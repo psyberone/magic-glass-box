@@ -97,6 +97,28 @@ class LiveM18ContractTests(unittest.TestCase):
                 ]
             )
 
+    def test_two_project_budget_authority_keeps_individual_and_aggregate_caps(
+        self,
+    ) -> None:
+        self.assertEqual(
+            live_m18._budget_authority(10_000_000),
+            {
+                "run_microusd": 10_000_000,
+                "project_microusd": 10_000_000,
+                "grant_microusd": 20_000_000,
+            },
+        )
+
+    def test_live_targets_pin_the_current_published_primaries(self) -> None:
+        self.assertEqual(
+            live_m18.MGB_REVISION,
+            "bdf8166247ceb0b00636127dcfb5f80b84cf8b5d",
+        )
+        self.assertEqual(
+            live_m18.IK_REVISION,
+            "9cf4c0e6ae2e29450a6a3604285b48e8208c1850",
+        )
+
     def test_live_policy_uses_the_approved_bounded_operator_window(self) -> None:
         bindings = {
             name: {"id": "cpb_" + character * 32}
@@ -671,6 +693,11 @@ class LiveM18ContractTests(unittest.TestCase):
             github_specs=specs,
             budget_ceiling_microusd=1_700_000,
         )
+
+        budget = database.get_provider_grant(live_m18.GRANT_NAME)["policy"]["budget"]
+        self.assertEqual(budget["run_microusd"], 1_700_000)
+        self.assertEqual(budget["project_microusd"], 1_700_000)
+        self.assertEqual(budget["grant_microusd"], 3_400_000)
 
         observations = [
             json.loads(line)
@@ -1358,25 +1385,43 @@ class LiveM18ContractTests(unittest.TestCase):
         self.assertNotIn("--outdir /tmp/m18-dist", recipe)
         self.assertLess(recipe.index("make PYTHON="), recipe.index("cp -R "))
 
-    def test_ik_work_item_tracks_the_open_participant_help_issue(self) -> None:
+    def test_mgb_work_item_requests_a_bounded_cli_version_surface(self) -> None:
+        work_item = live_m18._work_item(MGB_PROJECT)
+
+        self.assertEqual(work_item.source, "manual")
+        self.assertEqual(work_item.external_id, "M18-MGB-CLI-VERSION")
+        self.assertEqual(work_item.title, "Expose the installed MGB version in the CLI")
+        self.assertIn("top-level --version", work_item.brief)
+        self.assertTrue(
+            any(
+                "does not require a command or database" in criterion
+                for criterion in work_item.acceptance_criteria
+            )
+        )
+        self.assertIn(
+            "Do not change the package version.",
+            work_item.constraints,
+        )
+
+    def test_ik_work_item_tracks_the_open_external_id_filter_issue(self) -> None:
         work_item = live_m18._work_item(IK_PROJECT)
 
         self.assertEqual(work_item.source, "github")
-        self.assertEqual(work_item.external_id, "11")
+        self.assertEqual(work_item.external_id, "8")
         self.assertEqual(
             work_item.title,
-            "Clarify participant handles and message body limits in CLI help",
+            "Support exact external-ID filtering for project claim queues",
         )
         self.assertIn(
-            "session-create --participant accepts a handle",
+            "--external-id EXACT",
             work_item.brief,
         )
         self.assertIn(
-            "Boundary-size and oversize UTF-8 bodies produce documented outcomes.",
+            "A missing external ID returns a successful empty list.",
             work_item.acceptance_criteria,
         )
         self.assertIn(
-            "Do not accept user IDs as a second participant identifier.",
+            "Do not add partial, fuzzy, or semantic matching.",
             work_item.constraints,
         )
 

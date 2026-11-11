@@ -99,8 +99,8 @@ WORKER_IMAGE = "magic-glass-box/worker:m18r13-14582ae"
 VALIDATION_IMAGE = "magic-glass-box/validation:m18r13-14582ae"
 MGB_PROJECT = "magic-glass-box-m18"
 IK_PROJECT = "imitation-krab-m18"
-MGB_REVISION = "3935100d8c5802f1d821f0405e71510a4abd753d"
-IK_REVISION = "73e9e2c954e144bb1fc106b27c2e25905c69f389"
+MGB_REVISION = "bdf8166247ceb0b00636127dcfb5f80b84cf8b5d"
+IK_REVISION = "9cf4c0e6ae2e29450a6a3604285b48e8208c1850"
 MGB_PROFILE_NAMES = ("M18 MGB Producer", "M18 MGB Reviewer")
 IK_PROFILE_NAMES = ("M18 IK Producer", "M18 IK Reviewer")
 CONFIGURATION_NAME = "m18-implementation"
@@ -162,6 +162,14 @@ def _budget_microusd(value: str) -> int:
             f"must be between 1 and {MAX_LIVE_BUDGET_MICROUSD} microusd"
         )
     return parsed
+
+
+def _budget_authority(project_microusd: int) -> dict[str, int]:
+    return {
+        "run_microusd": project_microusd,
+        "project_microusd": project_microusd,
+        "grant_microusd": project_microusd * 2,
+    }
 
 
 def _runtime_diagnostics(logs: Sequence[str]) -> list[dict[str, Any]]:
@@ -600,13 +608,13 @@ def _project_context(project_key: str, repository: Path) -> ProjectContext:
                         "meaningful mutation-kill floor."
                     ),
                     (
-                        "For this bounded producer run, execute only focused metadata "
-                        "and wheel checks. The control plane owns the complete quality "
+                        "For this bounded producer run, execute only focused CLI "
+                        "version checks. The control plane owns the complete quality "
                         "suite in its pinned post-review validation container."
                     ),
                     (
-                        "Do not widen this packaging-metadata task into versioning, "
-                        "runtime-dependency, build-backend, or release-process changes."
+                        "Do not widen this CLI-version task into a package-version, "
+                        "runtime-dependency, build-backend, or release-process change."
                     ),
                     "Do not commit, push, open a pull request, or use the network.",
                 ],
@@ -655,53 +663,50 @@ def _work_item(project_key: str) -> WorkItemEnvelope:
     common = {
         "schema_version": 1,
         "source": "manual",
-        "source_updated_at": "2026-11-04T22:30:00Z",
+        "source_updated_at": "2026-11-11T00:00:00Z",
         "priority": "normal",
     }
     if project_key == MGB_PROJECT:
         return WorkItemEnvelope.from_mapping(
             {
                 **common,
-                "external_id": "M18-MGB-LICENSE-METADATA",
-                "title": "Modernize package license metadata",
+                "external_id": "M18-MGB-CLI-VERSION",
+                "title": "Expose the installed MGB version in the CLI",
                 "brief": (
-                    "Replace the deprecated project.license TOML table with the "
-                    "standard SPDX expression for MIT. Raise only the setuptools "
-                    "build-system lower bound to the version family that first "
-                    "supports SPDX expressions (>=77). Preserve the package version, "
-                    "runtime dependencies, build backend, installed license file, "
-                    "and all runtime behavior. Add only the smallest durable "
-                    "verification needed to prevent regression."
+                    "Add a top-level --version option that reports the installed "
+                    "Magic Glass Box distribution version and exits successfully "
+                    "without opening a database or requiring a subcommand. Use one "
+                    "authoritative package-metadata source for both the console "
+                    "entry point and python -m magic_glass_box, and add the smallest "
+                    "durable regression coverage."
                 ),
                 "acceptance_criteria": [
-                    "pyproject.toml uses the SPDX string MIT for project.license.",
                     (
-                        "A wheel build emits License-Expression: MIT and still "
-                        "contains the repository MIT license file."
+                        "magic-glass-box --version prints the installed distribution "
+                        "version and exits successfully."
                     ),
-                    "The setuptools project.license-table deprecation is absent.",
                     (
-                        "build-system.requires declares setuptools>=77 and the wheel "
-                        "proof passes with setuptools 77.0.1."
+                        "The top-level --version path does not require a command or "
+                        "database."
                     ),
+                    (
+                        "python -m magic_glass_box --version reports the same value "
+                        "as the installed console entry point."
+                    ),
+                    "Top-level help documents the version option.",
                     "The complete quality suite passes at the existing coverage floor.",
-                    (
-                        "No package version, runtime dependency, backend, or "
-                        "release-policy change is made."
-                    ),
+                    "No package version or dependency changes are made.",
                 ],
                 "constraints": [
-                    "Keep the change narrowly within package metadata and its proof.",
+                    "Keep the change narrowly within CLI version reporting and tests.",
                     "Use RED-first verification where a repository test is warranted.",
-                    (
-                        "Do not regenerate runtime dependency locks for this "
-                        "build-metadata-only change."
-                    ),
+                    "Do not change the package version.",
+                    "Do not add a runtime dependency.",
+                    "Do not change the build backend or release process.",
                     "Do not leave test-output, build, coverage, or cache artifacts.",
                     (
                         "Do not run the complete repository quality suite inside the "
-                        "producer sandbox; run the focused license test and wheel "
-                        "proof."
+                        "producer sandbox; run only focused CLI version tests."
                     ),
                     "Do not commit, push, open a pull request, or use the network.",
                 ],
@@ -709,48 +714,50 @@ def _work_item(project_key: str) -> WorkItemEnvelope:
                     {
                         "type": "note",
                         "value": (
-                            "The warning was observed during the M18 source/wheel "
-                            "quality gate and becomes actionable before February 2027."
+                            "Operators currently cannot identify the installed MGB "
+                            "build through its primary command surface."
                         ),
                     }
                 ],
-                "labels": ["m18-live", "packaging", "license"],
+                "labels": ["m18-live", "cli", "packaging"],
             }
         )
     return WorkItemEnvelope.from_mapping(
         {
             **common,
             "source": "github",
-            "external_id": "11",
-            "source_updated_at": "2026-11-06T17:14:45Z",
-            "title": "Clarify participant handles and message body limits in CLI help",
+            "external_id": "8",
+            "source_updated_at": "2026-11-06T15:07:49Z",
+            "title": "Support exact external-ID filtering for project claim queues",
             "brief": (
-                "Imitation Krab issue #11 reports that session-create --participant "
-                "accepts a handle, not a stable usr_... ID, while send bodies are "
-                "limited to 16 KiB of UTF-8 text. Render the participant argument as "
-                "--participant HANDLE, reject a usr_... participant locally with an "
-                "actionable handle-specific message, and document the shared limit "
-                "for both --body and --body-file without changing server semantics."
+                "Imitation Krab issue #8 requests an exact-match --external-id EXACT "
+                "filter on the existing project issue and pull-request queues and "
+                "their HTTP list endpoints. The filter may combine with existing "
+                "status and assignee filters, must preserve project and kind scope, "
+                "and must not change claims --mine."
             ),
             "acceptance_criteria": [
-                "Top-level and command-specific help use handle terminology.",
+                "Matching is exact, deterministic, and uses the stored external ID.",
                 (
-                    "A usr_... participant fails before mutation with an actionable "
-                    "message, while valid handles continue to work unchanged."
+                    "A match returns at most one claim because project, kind, and "
+                    "external ID are unique."
                 ),
+                "A missing external ID returns a successful empty list.",
+                "Project membership and cross-project scope hiding remain unchanged.",
+                "Existing claims --mine behavior is unchanged.",
+                "Schemas, README examples, and CLI help are updated.",
                 (
-                    "send --help states the 16 KiB UTF-8 limit for both --body and "
-                    "--body-file."
+                    "Tests cover matches, misses, kind and project isolation, combined "
+                    "filters, malformed input, and query bounds."
                 ),
-                "Boundary-size and oversize UTF-8 bodies produce documented outcomes.",
-                "The server-side size check and clear oversize error remain intact.",
                 "The complete unittest suite and branch-aware coverage floor pass.",
             ],
             "constraints": [
                 "Use only the Python standard library.",
-                "Do not accept user IDs as a second participant identifier.",
-                "Do not increase the body limit.",
-                "Do not add profiles or participant discovery.",
+                "Do not add partial, fuzzy, or semantic matching.",
+                "Do not parse GitHub or GitLab URLs.",
+                "Do not remove kind from mutation routes.",
+                "Do not change claim IDs or queue authority.",
                 "Use RED-first happy- and sad-path verification.",
                 "Do not commit, push, open a pull request, or use the network.",
             ],
@@ -758,13 +765,12 @@ def _work_item(project_key: str) -> WorkItemEnvelope:
                 {
                     "type": "note",
                     "value": (
-                        "Imported from psyberone/imitation-krab issue #11 after the "
-                        "earlier liveness-copy work item became a truthful no-op on "
-                        "the current 0.7.0 primary."
+                        "Imported from psyberone/imitation-krab issue #8 as a bounded "
+                        "Krab-native queue read primitive."
                     ),
                 }
             ],
-            "labels": ["m18-live", "cli", "documentation", "enhancement"],
+            "labels": ["m18-live", "cli", "api", "enhancement"],
         }
     )
 
@@ -1426,6 +1432,7 @@ def _prepare_control_plane(
         budget_ceiling_microusd=budget_ceiling_microusd,
     ).to_dict()
     grant_value["connector_name"] = CONNECTOR_NAME
+    grant_value["budget"].update(_budget_authority(budget_ceiling_microusd))
     from magic_glass_box.inference import InferenceGrantSpec
 
     control.add_connector_provider_grant(
@@ -2614,6 +2621,10 @@ def _report(
         "model": MODEL,
         "billing_basis": "OpenAI ChatGPT subscription/quota; invoice cost unavailable",
         "budget_ceiling_microusd": budget_ceiling_microusd,
+        "budget_authority": {
+            **_budget_authority(budget_ceiling_microusd),
+            "project_count": len(executions),
+        },
         "provider_invocations": len(provider_invocations),
         "provider_invocation_evidence": provider_evidence,
         "provider_effect_recovery": _lost_receipt_evidence(state_root, database),
@@ -2677,7 +2688,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--budget-ceiling-microusd",
         type=_budget_microusd,
         default=DEFAULT_BUDGET_MICROUSD,
-        help="durable proof ceiling; explicit live authorization is still required",
+        help=(
+            "per-project durable proof ceiling; the shared grant is this ceiling "
+            "times two; explicit live authorization is still required"
+        ),
     )
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument(
@@ -2837,10 +2851,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         executions = existing_executions
 
     stored_grant = database.get_provider_grant(GRANT_NAME)
-    if (
-        stored_grant["policy"]["budget"]["project_microusd"]
-        != args.budget_ceiling_microusd
-    ):
+    stored_budget = stored_grant["policy"]["budget"]
+    expected_budget = _budget_authority(args.budget_ceiling_microusd)
+    if {key: stored_budget[key] for key in expected_budget} != expected_budget:
         raise RuntimeError("existing provider budget does not match this M18 proof")
 
     connector = database.get_inference_connector(CONNECTOR_NAME)
