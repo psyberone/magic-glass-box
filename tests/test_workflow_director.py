@@ -1867,6 +1867,27 @@ class WorkflowDirectorTests(unittest.TestCase):
         self.drive_activated_provider_effects(enqueued, bindings=bindings)
         return enqueued, gate, activation, bindings
 
+    def issue_activated_provider_landing(
+        self, *, external_id: str
+    ) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+        enqueued, gate, _activation, _bindings = self.activated_provider_landing(
+            external_id=external_id
+        )
+        self.assertFalse(
+            self.director().advance(
+                enqueued["id"], expected_version=enqueued["version"]
+            )
+        )
+        claimed = self.database.get_workflow_execution(enqueued["id"])
+        self.assertFalse(
+            self.director().advance(claimed["id"], expected_version=claimed["version"])
+        )
+        awaiting = self.database.get_workflow_execution(enqueued["id"])
+        issued = self.control.get_provider_landing(
+            awaiting["landing"]["provider_landing_id"]
+        )
+        return awaiting, gate, issued
+
     @staticmethod
     def activated_effect_response(
         request: ServiceOperationRequest,
@@ -5598,6 +5619,203 @@ class WorkflowDirectorTests(unittest.TestCase):
                 workflow_execution_id=oversized_execution_id,
                 workflow_execution_version=1,
             )
+
+    def test_activated_workflow_cancellation_requires_activation_owner(self) -> None:
+        coordinator = self.database.create_user(
+            "cancellation-coordinator", "Cancellation Coordinator"
+        )
+        execution, _activation, _bindings = self.start_activated_provider_execution(
+            external_id="activated-cancellation-authority",
+            requested_by=coordinator["id"],
+        )
+
+        with self.assertRaisesRegex(ConflictError, "activation owner"):
+            self.control.cancel_workflow_execution(
+                execution["id"],
+                expected_version=execution["version"],
+                cancelled_by_handle=coordinator["handle"],
+                reason="The requester cannot supersede the pinned owner.",
+            )
+
+        unchanged = self.database.get_workflow_execution(execution["id"])
+        self.assertEqual(unchanged["state"], "active")
+        self.assertEqual(unchanged["version"], execution["version"])
+
+        cancelled = self.control.cancel_workflow_execution(
+            execution["id"],
+            expected_version=execution["version"],
+            cancelled_by_handle="operator",
+            reason="The pinned activation owner stopped the workflow.",
+        )
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["events"][-1]["actor"], "operator")
+
+    def test_provider_landing_retry_rechecks_latest_maintainer_gate(self) -> None:
+        awaiting, gate, issued = self.issue_activated_provider_landing(
+            external_id="landing-gate-revalidation"
+        )
+        operation = issued["operation"]
+        first_attempt = self.database.begin_service_operation_attempt(
+            operation["id"],
+            phase="invoke",
+            owner_id="first-landing-supervisor",
+            expected_version=operation["version"],
+            lease_seconds=60,
+        )
+        retryable = self.database.fail_service_operation_attempt(
+            first_attempt["attempt"]["id"],
+            owner_id="first-landing-supervisor",
+            expected_operation_version=first_attempt["operation"]["version"],
+            outcome="unavailable",
+            error_code="provider_unavailable",
+        )
+        self.assertEqual(retryable["state"], "retryable")
+        with self.database.connect() as connection, connection:
+            connection.execute(
+                "UPDATE service_operations SET eligible_at = ? WHERE id = ?",
+                ("2000-01-01T00:00:00.000000+00:00", operation["id"]),
+            )
+        policy = self.database.get_gate_policy(gate["policy_id"])
+        self.control.record_maintainer_review(
+            gate["policy_id"],
+            review_request={
+                "schema_version": 1,
+                "decision": "changes_requested",
+                "summary": "Do not land the candidate yet.",
+                "details": ["The latest maintainer disposition withdrew approval."],
+            },
+            recorded_by_handle="operator",
+            expected_policy_revision=policy["policy_revision"],
+        )
+        self.assertFalse(self.database.gate_readiness(gate["policy_id"])["ready"])
+
+        with self.assertRaisesRegex(ConflictError, "gates are not ready"):
+            self.database.begin_service_operation_attempt(
+                operation["id"],
+                phase="invoke",
+                owner_id="stale-landing-supervisor",
+                expected_version=retryable["version"],
+                lease_seconds=60,
+            )
+
+        unchanged = self.database.get_service_operation(operation["id"])
+        self.assertEqual(unchanged["state"], "retryable")
+        self.assertEqual(unchanged["version"], retryable["version"])
+        self.assertEqual(len(unchanged["attempts"]), 1)
+
+    def test_provider_landing_invoke_rechecks_open_target_hold(self) -> None:
+        awaiting, _gate, issued = self.issue_activated_provider_landing(
+            external_id="landing-hold-revalidation"
+        )
+        self.control.place_integration_target_hold(
+            awaiting["id"],
+            expected_execution_version=awaiting["version"],
+            reason_summary="A post-approval regression blocks provider dispatch.",
+            placed_by_handle="operator",
+            idempotency_key="pre-dispatch-target-hold",
+        )
+
+        operation = issued["operation"]
+        with self.assertRaisesRegex(ConflictError, "target is held"):
+            self.database.begin_service_operation_attempt(
+                operation["id"],
+                phase="invoke",
+                owner_id="held-landing-supervisor",
+                expected_version=operation["version"],
+                lease_seconds=60,
+            )
+
+        unchanged = self.database.get_service_operation(operation["id"])
+        self.assertEqual(unchanged["state"], "pending")
+        self.assertEqual(unchanged["attempts"], [])
+
+    def test_provider_landing_invoke_rechecks_workflow_cancellation(self) -> None:
+        awaiting, _gate, issued = self.issue_activated_provider_landing(
+            external_id="landing-cancellation-revalidation"
+        )
+        self.control.cancel_workflow_execution(
+            awaiting["id"],
+            expected_version=awaiting["version"],
+            cancelled_by_handle="operator",
+            reason="Cancel before the provider effect begins.",
+        )
+
+        operation = issued["operation"]
+        with self.assertRaisesRegex(ConflictError, "workflow authority is stale"):
+            self.database.begin_service_operation_attempt(
+                operation["id"],
+                phase="invoke",
+                owner_id="cancelled-landing-supervisor",
+                expected_version=operation["version"],
+                lease_seconds=60,
+            )
+
+        unchanged = self.database.get_service_operation(operation["id"])
+        self.assertEqual(unchanged["state"], "pending")
+        self.assertEqual(unchanged["attempts"], [])
+
+    def test_provider_landing_invoke_rejects_stale_queue_authority(self) -> None:
+        awaiting, _gate, issued = self.issue_activated_provider_landing(
+            external_id="landing-queue-revalidation"
+        )
+        with self.database.connect() as connection, connection:
+            connection.execute(
+                "UPDATE integration_queue_items SET state = 'queued' WHERE id = ?",
+                (awaiting["landing"]["queue_item_id"],),
+            )
+
+        operation = issued["operation"]
+        with self.assertRaisesRegex(ConflictError, "authority is stale"):
+            self.database.begin_service_operation_attempt(
+                operation["id"],
+                phase="invoke",
+                owner_id="stale-queue-supervisor",
+                expected_version=operation["version"],
+                lease_seconds=60,
+            )
+
+        unchanged = self.database.get_service_operation(operation["id"])
+        self.assertEqual(unchanged["state"], "pending")
+        self.assertEqual(unchanged["attempts"], [])
+
+    def test_provider_landing_reconcile_survives_later_target_hold(self) -> None:
+        awaiting, _gate, issued = self.issue_activated_provider_landing(
+            external_id="landing-reconcile-after-hold"
+        )
+        operation = issued["operation"]
+        dispatch = self.database.begin_service_operation_attempt(
+            operation["id"],
+            phase="invoke",
+            owner_id="lost-landing-supervisor",
+            expected_version=operation["version"],
+            lease_seconds=60,
+        )
+        self.database.fail_service_operation_attempt(
+            dispatch["attempt"]["id"],
+            owner_id="lost-landing-supervisor",
+            expected_operation_version=dispatch["operation"]["version"],
+            outcome="ambiguous",
+            error_code="receipt_lost",
+        )
+        uncertain = self.database.get_service_operation(operation["id"])
+        self.assertEqual(uncertain["state"], "uncertain")
+        self.control.place_integration_target_hold(
+            awaiting["id"],
+            expected_execution_version=awaiting["version"],
+            reason_summary="Reconcile truth but do not issue a fresh merge.",
+            placed_by_handle="operator",
+            idempotency_key="post-dispatch-target-hold",
+        )
+
+        reconciliation = self.database.begin_service_operation_attempt(
+            operation["id"],
+            phase="reconcile",
+            owner_id="replacement-landing-supervisor",
+            expected_version=uncertain["version"],
+            lease_seconds=60,
+        )
+        self.assertEqual(reconciliation["attempt"]["phase"], "reconcile")
+        self.assertEqual(reconciliation["operation"]["state"], "dispatching")
 
     def test_restart_safe_change_round_reaches_exact_maintainer_handoff(self) -> None:
         # A later profile revision must not rewrite the workflow's pinned producer.

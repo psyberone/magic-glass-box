@@ -411,7 +411,9 @@ integration ledger remains truthful.
   ruling. One `correction_limit` resolution may authorize exactly one more
   bounded round and records an immutable ceiling-extension artifact; that
   authority cannot be consumed again. Cancellation remains explicit and no
-  ruling may silently weaken another failure.
+  ruling may silently weaken another failure. Before activation, only the
+  workflow requester may cancel an execution; after activation, cancellation
+  belongs only to the pinned activation owner.
 - A failed validation also stops at an explicit ruling. Continuing reruns only
   that same pinned validation against the same exact candidate, once; another
   failure requires another ruling and never becomes passing evidence.

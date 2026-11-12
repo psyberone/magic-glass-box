@@ -466,6 +466,12 @@ explicit `continue` authorizes one retry. Manual `not_landed` receipts remain
 operator-attested facts and require an explicit fresh plan. Once either path
 records a matching `landed` receipt, workflow closeout rechecks the current
 gate and commits its outcome, thread seal, and workflow completion atomically.
+When issuing each new or retry provider-landing invocation attempt, MGB rechecks
+the latest gate disposition, workflow state, and integration-target hold inside
+the transaction that records durable dispatch authority. A withdrawn approval,
+cancelled workflow, or open hold prevents that authority from being issued.
+Reconciliation remains available after an ambiguous dispatch because it
+observes the already-issued effect rather than authorizing a replay.
 
 Activated provider completion adds one more boundary. A squash landing must
 return the authoritative landed commit tree, parent list and commit message,

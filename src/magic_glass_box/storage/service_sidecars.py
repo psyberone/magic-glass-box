@@ -63,6 +63,51 @@ def _owner_id(value: object) -> str:
 
 
 class ServiceSidecarStorage:
+    def _assert_provider_landing_invocation_ready(
+        self, connection: sqlite3.Connection, operation_id: str
+    ) -> None:
+        """Revalidate mutable landing authority immediately before dispatch."""
+
+        row = connection.execute(
+            "SELECT landing.state AS landing_state, "
+            "json_extract(landing.request_json, '$.policy_id') "
+            "AS landing_policy_id, "
+            "queue.state AS queue_state, queue.current_policy_id, "
+            "queue.integration_ref_id, binding.execution_id, "
+            "execution.state AS execution_state, "
+            "execution.stage AS execution_stage "
+            "FROM integration_provider_landings landing "
+            "JOIN integration_queue_items queue "
+            "ON queue.id = landing.queue_item_id "
+            "LEFT JOIN workflow_landing_bindings binding "
+            "ON binding.queue_item_id = queue.id "
+            "LEFT JOIN workflow_executions execution "
+            "ON execution.id = binding.execution_id "
+            "WHERE landing.service_operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+        if row is None:
+            return
+        if (
+            row["landing_state"] != "pending"
+            or row["queue_state"] != "awaiting_receipt"
+            or row["current_policy_id"] != row["landing_policy_id"]
+        ):
+            raise ConflictError("provider landing authority is stale")
+        if not self._gate_readiness(connection, row["current_policy_id"])["ready"]:
+            raise ConflictError("provider landing gates are not ready")
+        if row["execution_id"] is not None and (
+            row["execution_state"] != "active" or row["execution_stage"] != "landing"
+        ):
+            raise ConflictError("provider landing workflow authority is stale")
+        hold = connection.execute(
+            "SELECT 1 FROM integration_target_holds "
+            "WHERE integration_ref_id = ? AND state = 'open' LIMIT 1",
+            (row["integration_ref_id"],),
+        ).fetchone()
+        if hold is not None:
+            raise ConflictError("provider landing target is held")
+
     def _service_sidecar_record(
         self,
         connection: sqlite3.Connection,
@@ -1050,6 +1095,9 @@ class ServiceSidecarStorage:
                         )
                     if row["eligible_at"] is not None and row["eligible_at"] > now:
                         raise ConflictError("service operation is not eligible yet")
+                    self._assert_provider_landing_invocation_ready(
+                        connection, operation_id
+                    )
                 else:
                     if operation_spec.capability.mode == "read":
                         raise ConflictError(

@@ -1240,6 +1240,33 @@ class WorkflowStorageTests(unittest.TestCase):
             self.database.list_workflow_executions(state="cancelled"), [cancelled]
         )
 
+    def test_cancel_requires_the_unactivated_workflow_requester(self) -> None:
+        self.create_configuration()
+        execution = self.start()
+        outsider = self.database.create_user("workflow-outsider", "Workflow Outsider")
+
+        with self.assertRaisesRegex(ConflictError, "workflow requester"):
+            self.database.cancel_workflow_execution(
+                execution["id"],
+                expected_version=execution["version"],
+                cancelled_by=outsider["id"],
+                reason="An unrelated user must not cancel this workflow.",
+            )
+
+        unchanged = self.database.get_workflow_execution(execution["id"])
+        self.assertEqual(unchanged["state"], "active")
+        self.assertEqual(unchanged["version"], execution["version"])
+        self.assertEqual(unchanged["events"], execution["events"])
+
+        cancelled = self.database.cancel_workflow_execution(
+            execution["id"],
+            expected_version=execution["version"],
+            cancelled_by=self.user["id"],
+            reason="The requester stopped their workflow.",
+        )
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["events"][-1]["actor"], self.user["handle"])
+
     def test_active_workflow_keeps_its_work_thread_open_until_cancelled(self) -> None:
         self.create_configuration()
         run = self.database.create_run(

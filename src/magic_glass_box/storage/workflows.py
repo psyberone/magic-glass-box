@@ -5632,7 +5632,14 @@ class WorkflowStorage:
                 connection.execute("BEGIN IMMEDIATE")
                 self._active_user(connection, cancelled_by, role="workflow canceller")
                 row = connection.execute(
-                    "SELECT state, version FROM workflow_executions WHERE id = ?",
+                    "SELECT execution.state, execution.version, "
+                    "execution.requested_by, "
+                    "execution.workflow_activation_version_id, "
+                    "activation.acknowledged_by AS activation_owner "
+                    "FROM workflow_executions execution "
+                    "LEFT JOIN workflow_activation_versions activation "
+                    "ON activation.id = execution.workflow_activation_version_id "
+                    "WHERE execution.id = ?",
                     (execution_id,),
                 ).fetchone()
                 if row is None:
@@ -5643,6 +5650,18 @@ class WorkflowStorage:
                     raise ConflictError(
                         f"workflow execution is not active: {row['state']}"
                     )
+                if row["workflow_activation_version_id"] is None:
+                    if row["requested_by"] != cancelled_by:
+                        raise ConflictError(
+                            "workflow cancellation requires the workflow requester"
+                        )
+                else:
+                    if row["activation_owner"] is None:
+                        raise StorageError("workflow activation owner is unavailable")
+                    if row["activation_owner"] != cancelled_by:
+                        raise ConflictError(
+                            "workflow cancellation requires the activation owner"
+                        )
                 connection.execute(
                     "UPDATE workflow_executions SET state = 'cancelled', "
                     "version = version + 1, cancel_reason = ?, updated_at = ?, "
@@ -5668,7 +5687,12 @@ class WorkflowStorage:
                     ),
                 )
                 connection.commit()
-            except (ConcurrentUpdateError, ConflictError, NotFoundError):
+            except (
+                ConcurrentUpdateError,
+                ConflictError,
+                NotFoundError,
+                StorageError,
+            ):
                 connection.rollback()
                 raise
             except sqlite3.IntegrityError as exc:
