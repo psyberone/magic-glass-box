@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import stat
 import sys
@@ -22,6 +24,7 @@ from magic_glass_box.openai_chatgpt import (
     CHATGPT_DIRECT_SCOPE,
     BoundedHTTPSClient,
     ChatGPTAuthenticationError,
+    ChatGPTAuthenticationTimeout,
     ChatGPTConnectorError,
     ChatGPTOAuth,
     ChatGPTProfileStore,
@@ -722,6 +725,52 @@ class ChatGPTProfileStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ChatGPTAuthenticationError, "unsafe"):
             self.store.host_id()
 
+    def test_refresh_lock_contention_obeys_an_absolute_deadline(self) -> None:
+        operations: list[int] = []
+
+        def contended(_descriptor: int, operation: int) -> None:
+            operations.append(operation)
+            raise BlockingIOError
+
+        ticks = iter((10.0, 10.02, 10.04))
+        with (
+            mock.patch(
+                "magic_glass_box.openai_chatgpt.fcntl.flock",
+                side_effect=contended,
+            ),
+            mock.patch(
+                "magic_glass_box.openai_chatgpt.time.monotonic",
+                side_effect=lambda: next(ticks),
+            ),
+            mock.patch("magic_glass_box.openai_chatgpt.time.sleep") as sleep,
+            self.assertRaisesRegex(ChatGPTAuthenticationError, "timed out"),
+            self.store.refresh_lock(deadline=10.03),
+        ):
+            self.fail("a contended refresh lock must not be acquired")
+
+        self.assertTrue(operations)
+        self.assertTrue(
+            all(operation == fcntl.LOCK_EX | fcntl.LOCK_NB for operation in operations)
+        )
+        self.assertEqual(sleep.call_count, 2)
+
+        for invalid_deadline in ("invalid", float("inf")):
+            with (
+                self.subTest(deadline=invalid_deadline),
+                self.assertRaises(ChatGPTAuthenticationError),
+                self.store.refresh_lock(deadline=invalid_deadline),  # type: ignore[arg-type]
+            ):
+                self.fail("an invalid refresh-lock deadline must not be acquired")
+
+        with (
+            mock.patch(
+                "magic_glass_box.openai_chatgpt.time.monotonic", return_value=10
+            ),
+            self.assertRaisesRegex(ChatGPTAuthenticationError, "timed out"),
+            self.store.refresh_lock(deadline=10),
+        ):
+            self.fail("an elapsed refresh-lock deadline must not be acquired")
+
 
 class ChatGPTOAuthTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -889,6 +938,201 @@ class ChatGPTOAuthTests(unittest.TestCase):
         self.assertEqual(form["grant_type"], ["refresh_token"])
         self.assertEqual(form["refresh_token"], ["refresh-secret"])
         self.assertNotIn("scope", form)
+
+    def test_access_token_rejects_invalid_timeouts_before_credential_use(self) -> None:
+        host_id = self.store.host_id()
+        self.store.save_registration(CLIENT_ID)
+        self.store.save_session(
+            ChatGPTSession.from_mapping(
+                session_mapping(
+                    ext_agent_host_id=host_id,
+                    expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                )
+            )
+        )
+        oauth = self.oauth(FakeHTTPClient())
+
+        for timeout in (True, "1", 0, -1, float("inf"), float("nan")):
+            with (
+                self.subTest(timeout=timeout),
+                self.assertRaisesRegex(
+                    ChatGPTAuthenticationError, "credential timeout is invalid"
+                ),
+            ):
+                oauth.access_token(timeout=timeout)  # type: ignore[arg-type]
+
+        with mock.patch(
+            "magic_glass_box.openai_chatgpt.time.monotonic", return_value=10
+        ):
+            self.assertEqual(oauth.access_token(timeout=0.5), "access-secret")
+
+    def test_refresh_lock_and_http_share_one_credential_deadline(self) -> None:
+        host_id = self.store.host_id()
+        self.store.save_registration(CLIENT_ID)
+        self.store.save_session(
+            ChatGPTSession.from_mapping(
+                session_mapping(
+                    ext_agent_host_id=host_id,
+                    expires_at=(datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+                )
+            )
+        )
+        http = FakeHTTPClient(
+            token_response(access_token="too-late")  # noqa: S106 - test token
+        )
+        oauth = self.oauth(http)
+        ticks = iter((10.0, 10.1, 10.2, 10.6))
+
+        with (
+            mock.patch(
+                "magic_glass_box.openai_chatgpt.time.monotonic",
+                side_effect=lambda: next(ticks),
+            ),
+            self.assertRaises(ChatGPTAuthenticationTimeout),
+        ):
+            oauth.access_token(timeout=0.5)
+
+        self.assertEqual(len(http.requests), 1)
+        self.assertAlmostEqual(http.requests[0]["timeout"], 0.3)
+        self.assertEqual(self.store.session().access_token, "access-secret")
+
+    def test_completed_login_cannot_be_erased_by_an_inflight_refresh(self) -> None:
+        host_id = self.store.host_id()
+        self.store.save_registration(CLIENT_ID)
+        self.store.save_session(
+            ChatGPTSession.from_mapping(
+                session_mapping(
+                    ext_agent_host_id=host_id,
+                    expires_at=(datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+                )
+            )
+        )
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+
+        class BlockingRefreshHTTP:
+            def request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: float,
+                max_response_bytes: int,
+            ) -> HTTPResponse:
+                del method, url, headers, body, timeout, max_response_bytes
+                refresh_started.set()
+                if not release_refresh.wait(2):
+                    raise AssertionError("refresh test gate timed out")
+                return HTTPResponse(
+                    400,
+                    "application/json",
+                    b'{"error":"invalid_grant"}',
+                    "req_terminal",
+                )
+
+        class CoordinatedLock:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.owner: int | None = None
+                self.waiting = threading.Event()
+
+            @contextlib.contextmanager
+            def acquire(self, *, deadline: float | None = None):
+                del deadline
+                if not self.lock.acquire(blocking=False):
+                    self.waiting.set()
+                    self.lock.acquire()
+                self.owner = threading.get_ident()
+                try:
+                    yield
+                finally:
+                    self.owner = None
+                    self.lock.release()
+
+        gate = CoordinatedLock()
+        unsafe_write = threading.Event()
+        original_save_registration = self.store.save_registration
+        original_save_session = self.store.save_session
+
+        def guarded_save_registration(client_id: str) -> None:
+            if gate.owner != threading.get_ident():
+                unsafe_write.set()
+            original_save_registration(client_id)
+
+        def guarded_save_session(session: ChatGPTSession) -> None:
+            if gate.owner != threading.get_ident():
+                unsafe_write.set()
+            original_save_session(session)
+
+        refresh_errors: list[BaseException] = []
+        login_errors: list[BaseException] = []
+        login_result: list[ChatGPTSession] = []
+        refresh_oauth = self.oauth(BlockingRefreshHTTP())
+        login_http = FakeHTTPClient(
+            token_response(
+                access_token="login-access",  # noqa: S106 - test token
+                refresh_token="login-refresh",  # noqa: S106 - test token
+            )
+        )
+        login_oauth = self.oauth(login_http)
+        attempt = login_oauth.begin("http://127.0.0.1:54321/auth/callback")
+
+        def refresh_worker() -> None:
+            try:
+                refresh_oauth.access_token(timeout=2)
+            except ChatGPTAuthenticationError:
+                return
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                refresh_errors.append(exc)
+
+        def login_worker() -> None:
+            try:
+                login_result.append(
+                    login_oauth.complete(
+                        attempt,
+                        {"code": "authorization-code", "state": attempt.state},
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                login_errors.append(exc)
+
+        with (
+            mock.patch.object(self.store, "refresh_lock", gate.acquire),
+            mock.patch.object(
+                self.store, "save_registration", guarded_save_registration
+            ),
+            mock.patch.object(self.store, "save_session", guarded_save_session),
+        ):
+            refresh_thread = threading.Thread(target=refresh_worker)
+            login_thread = threading.Thread(target=login_worker)
+            refresh_thread.start()
+            self.assertTrue(refresh_started.wait(1))
+            login_thread.start()
+            try:
+                observation_deadline = time.monotonic() + 1
+                while (
+                    not unsafe_write.is_set()
+                    and not gate.waiting.is_set()
+                    and time.monotonic() < observation_deadline
+                ):
+                    time.sleep(0.005)
+                self.assertFalse(unsafe_write.is_set())
+                self.assertTrue(gate.waiting.is_set())
+            finally:
+                release_refresh.set()
+                refresh_thread.join(2)
+                login_thread.join(2)
+
+        self.assertFalse(refresh_thread.is_alive())
+        self.assertFalse(login_thread.is_alive())
+        self.assertEqual(refresh_errors, [])
+        self.assertEqual(login_errors, [])
+        self.assertEqual(len(login_result), 1)
+        final_session = self.store.session()
+        self.assertIsNotNone(final_session)
+        self.assertEqual(final_session.access_token, "login-access")
 
     def test_refresh_without_replacement_id_token_preserves_validated_identity(
         self,
@@ -2231,8 +2475,14 @@ class OpenAIChatGPTConnectorTests(unittest.TestCase):
             def session(self) -> ChatGPTSession:
                 return self._session
 
-            def access_token(self) -> str:
+            def access_token(self, *, timeout: float) -> str:
+                self.assert_timeout(timeout)
                 return self._session.access_token
+
+            @staticmethod
+            def assert_timeout(timeout: float) -> None:
+                if timeout <= 0:
+                    raise AssertionError("credential timeout must be positive")
 
         return OpenAIChatGPTConnector(
             self.config,
@@ -2255,6 +2505,92 @@ class OpenAIChatGPTConnectorTests(unittest.TestCase):
             response.untrusted_response["protocol"],  # type: ignore[index]
             "openai-responses",
         )
+
+    def test_connector_bounds_credential_access_by_the_request_deadline(self) -> None:
+        class Credentials:
+            def __init__(self, session: ChatGPTSession) -> None:
+                self.selected = session
+                self.timeout: float | None = None
+
+            def session(self) -> ChatGPTSession:
+                return self.selected
+
+            def access_token(self, *, timeout: float) -> str:
+                self.timeout = timeout
+                return self.selected.access_token
+
+        credentials = Credentials(self.session)
+        connector = OpenAIChatGPTConnector(
+            self.config,
+            credentials=credentials,
+            responses=OpenAIResponsesClient(
+                FakeHTTPClient(
+                    HTTPResponse(
+                        200,
+                        "text/event-stream",
+                        completed_sse(),
+                        "req_deadline",
+                    )
+                )
+            ),
+        )
+        deadline = datetime.now(UTC) + timedelta(seconds=0.5)
+
+        response = connector.invoke(
+            invocation_request(self.scope, deadline=deadline.isoformat())
+        )
+
+        self.assertEqual(response.outcome, "succeeded")
+        self.assertIsNotNone(credentials.timeout)
+        assert credentials.timeout is not None
+        self.assertGreater(credentials.timeout, 0)
+        self.assertLessEqual(credentials.timeout, 0.5)
+
+        exact_deadline = datetime.now(UTC) + timedelta(seconds=1)
+        exact_request = invocation_request(
+            self.scope, deadline=exact_deadline.isoformat()
+        )
+        now_values = iter((exact_deadline - timedelta(seconds=0.1), exact_deadline))
+
+        class ExactBoundaryDatetime:
+            @staticmethod
+            def fromisoformat(value: str) -> datetime:
+                return datetime.fromisoformat(value)
+
+            @staticmethod
+            def now(_timezone: object) -> datetime:
+                return next(now_values)
+
+        exact_http = FakeHTTPClient()
+        with mock.patch(
+            "magic_glass_box.openai_chatgpt.datetime", ExactBoundaryDatetime
+        ):
+            exact_response = OpenAIChatGPTConnector(
+                self.config,
+                credentials=Credentials(self.session),
+                responses=OpenAIResponsesClient(exact_http),
+            ).invoke(exact_request)
+        self.assertEqual(exact_response.error_code, "deadline_expired")
+        self.assertEqual(exact_http.requests, [])
+
+        class TimedOutCredentials:
+            def session(self) -> ChatGPTSession:
+                return self_session
+
+            def access_token(self, *, timeout: float) -> str:
+                if timeout <= 0:
+                    raise AssertionError("credential timeout must be positive")
+                raise ChatGPTAuthenticationTimeout("credential access timed out")
+
+        self_session = self.session
+        http = FakeHTTPClient()
+        timed_out = OpenAIChatGPTConnector(
+            self.config,
+            credentials=TimedOutCredentials(),
+            responses=OpenAIResponsesClient(http),
+        ).invoke(invocation_request(self.scope))
+        self.assertEqual(timed_out.error_code, "deadline_expired")
+        self.assertEqual(http.requests, [])
 
     def test_v2_connector_normalizes_usage_and_fails_closed_when_missing(self) -> None:
         budget = {
@@ -2534,7 +2870,9 @@ class OpenAIChatGPTConnectorTests(unittest.TestCase):
                     raise self.error
                 return self.selected
 
-            def access_token(self) -> str:
+            def access_token(self, *, timeout: float) -> str:
+                if timeout <= 0:
+                    raise AssertionError("credential timeout must be positive")
                 if self.error is not None:
                     raise self.error
                 return self.selected.access_token
@@ -2585,7 +2923,9 @@ class OpenAIChatGPTConnectorTests(unittest.TestCase):
             def session(self) -> ChatGPTSession:
                 return self_session
 
-            def access_token(self) -> str:
+            def access_token(self, *, timeout: float) -> str:
+                if timeout <= 0:
+                    raise AssertionError("credential timeout must be positive")
                 return self_session.access_token
 
         self_session = self.session

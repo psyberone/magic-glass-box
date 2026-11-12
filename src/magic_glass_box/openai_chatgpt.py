@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -52,6 +53,8 @@ CHATGPT_SCOPES = (
 )
 MAX_AUTH_RESPONSE_BYTES = 1024 * 1024
 MAX_PROFILE_BYTES = 512 * 1024
+DEFAULT_CREDENTIAL_TIMEOUT_SECONDS = 30.0
+REFRESH_LOCK_POLL_SECONDS = 0.01
 CLIENT_ID_RE = re.compile(r"^oaiapp_[A-Za-z0-9_-]{8,240}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -61,6 +64,10 @@ class ChatGPTConnectorError(RuntimeError):
 
 
 class ChatGPTAuthenticationError(ChatGPTConnectorError):
+    pass
+
+
+class ChatGPTAuthenticationTimeout(ChatGPTAuthenticationError):
     pass
 
 
@@ -109,6 +116,26 @@ def _retry_after_seconds(value: str | None) -> int | None:
     if seconds < 1:
         return None
     return min(seconds, MAX_PROVIDER_RETRY_AFTER_SECONDS)
+
+
+def _credential_deadline(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ChatGPTAuthenticationError("credential timeout is invalid")
+    return time.monotonic() + float(timeout)
+
+
+def _remaining_credential_time(deadline: float) -> float:
+    if not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+        raise ChatGPTAuthenticationError("credential deadline is invalid")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ChatGPTAuthenticationTimeout("credential access timed out")
+    return remaining
 
 
 class HTTPClient(Protocol):
@@ -703,25 +730,40 @@ class ChatGPTProfileStore:
             ) from exc
 
     @contextlib.contextmanager
-    def refresh_lock(self) -> Iterator[None]:
+    def refresh_lock(self, *, deadline: float | None = None) -> Iterator[None]:
         self._ensure_directory()
+        if deadline is None:
+            deadline = _credential_deadline(DEFAULT_CREDENTIAL_TIMEOUT_SECONDS)
         path = self.directory / ".refresh.lock"
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             descriptor = os.open(path, flags, 0o600)
         except OSError as exc:
             raise ChatGPTAuthenticationError("refresh lock is unavailable") from exc
+        locked = False
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
                 raise ChatGPTAuthenticationError("refresh lock is unsafe")
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            while True:
+                remaining = _remaining_credential_time(deadline)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (BlockingIOError, InterruptedError):
+                    time.sleep(min(REFRESH_LOCK_POLL_SECONDS, remaining))
+                    continue
+                except OSError as exc:
+                    raise ChatGPTAuthenticationError(
+                        "refresh lock is unavailable"
+                    ) from exc
+                locked = True
+                break
             yield
         finally:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            finally:
-                os.close(descriptor)
+            if locked:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
 
 
 @dataclass(frozen=True, repr=False)
@@ -891,17 +933,18 @@ class ChatGPTOAuth:
             token = _strict_json_object(response.body, subject="token response")
         except ChatGPTConnectorError as exc:
             raise ChatGPTAuthenticationError(str(exc)) from exc
-        session = self._session_from_token(
-            token,
-            client_id=client_id,
-            host_id=self.store.host_id(),
-            nonce=attempt.nonce,
-            previous=self.store.session(),
-        )
-        if not session.sharing:
-            raise ChatGPTAuthenticationError("ChatGPT plan usage was not granted")
-        self.store.save_registration(client_id)
-        self.store.save_session(session)
+        with self.store.refresh_lock():
+            session = self._session_from_token(
+                token,
+                client_id=client_id,
+                host_id=self.store.host_id(),
+                nonce=attempt.nonce,
+                previous=self.store.session(),
+            )
+            if not session.sharing:
+                raise ChatGPTAuthenticationError("ChatGPT plan usage was not granted")
+            self.store.save_registration(client_id)
+            self.store.save_session(session)
         return session
 
     def _session_from_token(
@@ -1010,10 +1053,18 @@ class ChatGPTOAuth:
         error = value.get("error")
         return error if isinstance(error, str) else None
 
-    def access_token(self) -> str:
-        with self.store.refresh_lock():
+    def access_token(
+        self, *, timeout: float = DEFAULT_CREDENTIAL_TIMEOUT_SECONDS
+    ) -> str:
+        deadline = _credential_deadline(timeout)
+        session = self.session()
+        if session.is_fresh():
+            _remaining_credential_time(deadline)
+            return session.access_token
+        with self.store.refresh_lock(deadline=deadline):
             session = self.session()
             if session.is_fresh():
+                _remaining_credential_time(deadline)
                 return session.access_token
             body = urlencode(
                 {
@@ -1036,13 +1087,18 @@ class ChatGPTOAuth:
                         ),
                     },
                     body=body,
-                    timeout=30,
+                    timeout=_remaining_credential_time(deadline),
                     max_response_bytes=MAX_AUTH_RESPONSE_BYTES,
                 )
             except HTTPTransportError as exc:
+                try:
+                    _remaining_credential_time(deadline)
+                except ChatGPTAuthenticationTimeout as timeout_exc:
+                    raise timeout_exc from exc
                 raise ChatGPTAuthenticationError(
                     "ChatGPT token renewal is temporarily unavailable"
                 ) from exc
+            _remaining_credential_time(deadline)
             if not 200 <= response.status_code < 300:
                 error = self._oauth_error(response)
                 terminal = {
@@ -2036,7 +2092,7 @@ class OpenAIConnectorConfig:
 class ChatGPTCredentials(Protocol):
     def session(self) -> ChatGPTSession: ...
 
-    def access_token(self) -> str: ...
+    def access_token(self, *, timeout: float) -> str: ...
 
 
 def _response_authority(request: InferenceInvocationRequest) -> dict[str, Any]:
@@ -2135,7 +2191,13 @@ class OpenAIChatGPTConnector:
                 or session.credential_scope_sha256 != request.credential_scope_sha256
             ):
                 return self._failed(request, error_code="credential_scope_mismatch")
-            access_token = self.credentials.access_token()
+            deadline = datetime.fromisoformat(request.deadline)
+            remaining = (deadline - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                return self._failed(request, error_code="deadline_expired")
+            access_token = self.credentials.access_token(timeout=remaining)
+        except ChatGPTAuthenticationTimeout:
+            return self._failed(request, error_code="deadline_expired")
         except ChatGPTAuthenticationError:
             return self._failed(request, error_code="authentication_required")
         try:
@@ -2145,7 +2207,7 @@ class OpenAIChatGPTConnector:
                 request=request.request,
                 request_limit_bytes=request.request_limit_bytes,
                 response_limit_bytes=request.response_limit_bytes,
-                deadline=datetime.fromisoformat(request.deadline),
+                deadline=deadline,
                 max_output_tokens=(
                     None if request.budget is None else request.budget.max_output_tokens
                 ),

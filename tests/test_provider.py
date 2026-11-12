@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 import unittest
 from typing import Any
 from unittest import mock
 
+from magic_glass_box import provider as provider_module
 from magic_glass_box.domain import ProviderGrantSpec, ValidationError
 from magic_glass_box.provider import (
     BufferedHTTPProviderAdapter,
@@ -385,6 +388,68 @@ class JSONHTTPProviderAdapterTests(unittest.TestCase):
 
         self.assertEqual(len(connection.requests), 1)
         self.assertTrue(connection.closed)
+
+    def test_provider_deadline_interrupts_blocked_header_parsing(self) -> None:
+        class BlockingHeaderConnection(FakeConnection):
+            def __init__(self) -> None:
+                super().__init__(FakeResponse())
+                self.closed_event = threading.Event()
+
+            def getresponse(self) -> FakeResponse:
+                if self.closed_event.wait(0.75):
+                    raise OSError("connection closed at deadline")
+                return self.response
+
+            def close(self) -> None:
+                super().close()
+                self.closed_event.set()
+
+        connection = BlockingHeaderConnection()
+        adapter = JSONHTTPProviderAdapter(
+            lambda _scheme, _host, _port, _timeout: connection
+        )
+        started = time.monotonic()
+
+        with self.assertRaises(ProviderAmbiguousError):
+            adapter.invoke(policy(timeout_ms=100), "secret", {"input": "x"})
+
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(len(connection.requests), 1)
+        self.assertTrue(connection.closed)
+
+    def test_deadline_expiry_shuts_down_socket_before_closing_connection(self) -> None:
+        events: list[tuple[str, object | None]] = []
+        sock = mock.Mock()
+        sock.shutdown.side_effect = lambda how: events.append(("shutdown", how))
+
+        class Connection:
+            def __init__(self, *, include_socket: bool = True) -> None:
+                if include_socket:
+                    self.sock = sock
+
+            def close(self) -> None:
+                events.append(("close", None))
+
+        provider_module._expire_http_connection(Connection())  # noqa: SLF001
+        self.assertEqual(
+            events,
+            [("shutdown", socket.SHUT_RDWR), ("close", None)],
+        )
+
+        events.clear()
+        provider_module._expire_http_connection(  # noqa: SLF001
+            Connection(include_socket=False)
+        )
+        self.assertEqual(events, [("close", None)])
+
+        class FailingConnection:
+            sock = mock.Mock()
+
+            def close(self) -> None:
+                raise OSError("already closed")
+
+        FailingConnection.sock.shutdown.side_effect = OSError("already shut down")
+        provider_module._expire_http_connection(FailingConnection())  # noqa: SLF001
 
 
 class BufferedHTTPProviderAdapterTests(unittest.TestCase):

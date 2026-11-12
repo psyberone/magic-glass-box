@@ -6,6 +6,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+import magic_glass_box.candidates as candidates_module
 from magic_glass_box.candidates import (
     CANDIDATE_SCHEMA_VERSION,
     MAX_BASE_IMPORT_BYTES,
@@ -507,6 +509,55 @@ class CandidateKernelTests(unittest.TestCase):
         with mock.patch("magic_glass_box.candidates.os.killpg") as killpg:
             self.store._stop(process)  # noqa: SLF001 - process-group contract
         killpg.assert_called_once_with(4242, signal.SIGTERM)
+
+    def test_bounded_process_retries_nonblocking_partial_stdin_writes(self) -> None:
+        store = GitCandidateStore(
+            self.root / "nonblocking-input-store",
+            binary=self.git_binary,
+            timeout=2,
+        )
+        payload = b"candidate-input\x00" * 8192
+        original_write = os.write
+        original_set_blocking = os.set_blocking
+        write_attempts = 0
+
+        def temporarily_full(descriptor: int, value: bytes) -> int:
+            nonlocal write_attempts
+            write_attempts += 1
+            if write_attempts == 1:
+                raise BlockingIOError
+            return original_write(descriptor, value[:4096])
+
+        with (
+            mock.patch.object(
+                candidates_module.os,
+                "write",
+                side_effect=temporarily_full,
+            ),
+            mock.patch.object(
+                candidates_module.os,
+                "set_blocking",
+                wraps=original_set_blocking,
+            ) as set_blocking,
+        ):
+            completed = store._bounded_process(  # noqa: SLF001
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+                ],
+                operation=store._new_operation(),  # noqa: SLF001
+                output_limit=len(payload),
+                input_bytes=payload,
+                environment=dict(os.environ),
+                cwd=None,
+            )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout, payload)
+        self.assertGreater(write_attempts, 2)
+        self.assertEqual(set_blocking.call_count, 1)
+        self.assertFalse(set_blocking.call_args.args[1])
 
     def test_git_output_limit_stops_the_process_before_full_allocation(self) -> None:
         marker = self.root / "fake-git-completed"

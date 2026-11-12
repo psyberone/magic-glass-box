@@ -84,6 +84,11 @@ that envelope against its private route before adapting the transient request.
 Redirects are not followed. Provider output remains untrusted agent input and
 request/response bodies are not made durable.
 
+Each adapter request has one monotonic deadline covering request transmission,
+response-header parsing, and the bounded response body. A deadline watchdog
+actively closes the connection, so a peer cannot keep the adapter blocked by
+slow-dripping informational or final headers beyond the configured timeout.
+
 ## Durable audit boundary
 
 MGB stores the exact connector, deployment, route, policy digest, scope

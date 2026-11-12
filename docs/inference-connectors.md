@@ -408,7 +408,11 @@ An OAuth refresh response may rotate only the access or refresh token. When it
 omits `id_token`, the connector preserves the identity claims and ID token that
 were validated at interactive sign-in instead of revalidating the now-expired
 identity token. A newly returned ID token is always validated before the
-session is replaced.
+session is replaced. Token renewal and the final commit of a completed login
+share one bounded profile lock, so an in-flight refresh cannot erase or
+overwrite the new session. For an inference invocation, the request's absolute
+deadline also bounds credential-lock waiting and refresh transport; credential
+acquisition cannot extend the provider call's budget.
 
 For a disposable real-account proof after sign-in, first select a slug from
 `models`, then run exactly one explicitly opted-in attempt:

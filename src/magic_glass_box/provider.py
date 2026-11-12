@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -162,6 +164,15 @@ def _apply_http_deadline(connection: object, deadline: float) -> None:
         sock.settimeout(remaining)
 
 
+def _expire_http_connection(connection: object) -> None:
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        connection.close()
+
+
 def _read_http_response(
     response: object,
     connection: object,
@@ -221,6 +232,13 @@ def _invoke_http(
         parsed.port,
         timeout_seconds,
     )
+    watchdog = threading.Timer(
+        max(0.0, deadline - time.monotonic()),
+        _expire_http_connection,
+        (connection,),
+    )
+    watchdog.daemon = True
+    watchdog.start()
     status: int | None = None
     raw = b""
     content_type: str | None = None
@@ -278,6 +296,7 @@ def _invoke_http(
             response_bytes=len(raw),
         ) from exc
     finally:
+        watchdog.cancel()
         connection.close()
     if status is None or not 200 <= status < 300:
         raise ProviderUpstreamError(

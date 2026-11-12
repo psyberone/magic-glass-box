@@ -539,6 +539,7 @@ class GitCandidateStore:
             selector.register(process.stdout, selectors.EVENT_READ, "stdout")
             selector.register(process.stderr, selectors.EVENT_READ, "stderr")
             if process.stdin is not None:
+                os.set_blocking(process.stdin.fileno(), False)
                 if input_bytes:
                     selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
                 else:
@@ -562,6 +563,8 @@ class GitCandidateStore:
                                         input_offset : input_offset + 64 * 1024
                                     ],
                                 )
+                            except (BlockingIOError, InterruptedError):
+                                continue
                             except BrokenPipeError:
                                 written = 0
                                 input_offset = len(input_bytes)

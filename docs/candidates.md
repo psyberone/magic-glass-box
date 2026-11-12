@@ -83,6 +83,11 @@ configuration, credential helpers, hooks, replacement objects, lazy fetch,
 automatic maintenance, filesystem monitors, prompts, and submodule recursion
 are disabled. Only local file transport is enabled for base import.
 
+One monotonic operation deadline covers each candidate operation's complete Git
+command sequence. Subprocess stdin, stdout, and stderr are all transferred with
+nonblocking, partial-I/O-aware polling against that same deadline; a Git child
+cannot evade the limit by stopping its stdin reads.
+
 ## Cache and recovery
 
 Candidate repositories are derived caches beside the database:
