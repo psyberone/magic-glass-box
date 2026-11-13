@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from magic_glass_box.db import (
@@ -1686,9 +1687,20 @@ class WorkflowStorageTests(unittest.TestCase):
         path.chmod(0o600)
         historical = Database(path)
         user = historical.create_user("legacy-operator", "Legacy Operator")
-        instance = historical.create_krab_instance(
-            "Legacy Krab", "http://127.0.0.1:8765"
-        )
+        instance = {"id": "ksi_" + "0" * 32}
+        with closing(historical.connect()) as connection:
+            connection.execute(
+                "INSERT INTO krab_instances "
+                "(id, name, base_url, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    instance["id"],
+                    "Legacy Krab",
+                    "http://127.0.0.1:8765",
+                    "2026-10-23T12:00:00+00:00",
+                    "2026-10-23T12:00:00+00:00",
+                ),
+            )
         producer_identity = historical.store_krab_identity(
             instance["id"],
             KrabIdentity("usr_" + "4" * 32, "legacy-producer", 1),

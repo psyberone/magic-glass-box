@@ -93,8 +93,20 @@ class FakeControlPlane:
     def create_user(self, handle: str, display_name: str | None) -> dict[str, object]:
         return self._called("user.add", handle=handle, display_name=display_name)
 
-    def add_krab_instance(self, name: str, url: str) -> dict[str, object]:
-        return self._called("krab.instance-add", name=name, url=url)
+    def add_krab_instance(
+        self, name: str, url: str, *, schema_contract: int
+    ) -> dict[str, object]:
+        return self._called(
+            "krab.instance-add",
+            name=name,
+            url=url,
+            schema_contract=schema_contract,
+        )
+
+    def select_krab_schema_contract(
+        self, instance: str, **kwargs: object
+    ) -> dict[str, object]:
+        return self._called("krab.instance-contract", instance=instance, **kwargs)
 
     def add_krab_identity(self, **kwargs: object) -> dict[str, object]:
         return self._called("krab.identity-add", **kwargs)
@@ -110,6 +122,10 @@ class FakeControlPlane:
     def krab_sessions(self, **kwargs: object) -> tuple[dict[str, object], ...]:
         self.calls.append(("krab.sessions", kwargs))
         return ({"session_id": "ses_" + "1" * 32},)
+
+    def krab_work_claims(self, **kwargs: object) -> dict[str, object]:
+        self.calls.append(("krab.claims", kwargs))
+        return {"project_key": "box-project", "kind": "issue", "claims": []}
 
     def create_krab_session(self, **kwargs: object) -> dict[str, object]:
         return self._called("krab.session-create", **kwargs)
@@ -736,6 +752,7 @@ class CLITests(unittest.TestCase):
                 True,
                 (
                     ("instance-add", "add a Krab origin"),
+                    ("instance-contract", "select a Krab wire contract"),
                     (
                         "identity-add",
                         "verify and retain a Krab credential reference",
@@ -743,6 +760,7 @@ class CLITests(unittest.TestCase):
                     ("activity", "read metadata-only project activity"),
                     ("projects", "list projects visible to one Krab identity"),
                     ("sessions", "list sessions visible in one Krab project"),
+                    ("claims", "read one bounded Krab work-claim queue"),
                     ("session-create", "create a bounded Krab session"),
                     ("session-close", "close a terminal Krab session"),
                     ("inbox", "read one identity's bounded project inbox"),
@@ -1212,10 +1230,15 @@ class CLITests(unittest.TestCase):
             required_options,
             {
                 ("krab", "instance-add"): ("--url",),
+                ("krab", "instance-contract"): (
+                    "--schema-contract",
+                    "--expected-version",
+                ),
                 ("krab", "identity-add"): ("--token-file",),
                 ("krab", "activity"): ("--as-user",),
                 ("krab", "projects"): ("--as-user",),
                 ("krab", "sessions"): ("--as-user",),
+                ("krab", "claims"): ("--as-user", "--kind"),
                 ("krab", "session-create"): (
                     "--as-user",
                     "--label",
@@ -1604,6 +1627,16 @@ class CLITests(unittest.TestCase):
         self.assertEqual(
             choices,
             {
+                (("krab", "instance-add"), "schema_contract"): (7, 8),
+                (("krab", "instance-contract"), "schema_contract"): (7, 8),
+                (("krab", "claims"), "kind"): ("issue", "pull_request"),
+                (("krab", "claims"), "status"): (
+                    "available",
+                    "claimed",
+                    "active",
+                    "under_review",
+                    "done",
+                ),
                 (("krab", "send"), "completion_policy"): (
                     "workflow",
                     "receipt",
@@ -1827,9 +1860,34 @@ class CLITests(unittest.TestCase):
                 ["krab", "instance-add", "local", "--url", "http://localhost:8765"],
                 (
                     "krab.instance-add",
-                    {"name": "local", "url": "http://localhost:8765"},
+                    {
+                        "name": "local",
+                        "url": "http://localhost:8765",
+                        "schema_contract": 7,
+                    },
                 ),
                 {"operation": "krab.instance-add"},
+            ),
+            (
+                "krab.instance-contract",
+                [
+                    "krab",
+                    "instance-contract",
+                    "local",
+                    "--schema-contract",
+                    "8",
+                    "--expected-version",
+                    "1",
+                ],
+                (
+                    "krab.instance-contract",
+                    {
+                        "instance": "local",
+                        "schema_contract": 8,
+                        "expected_version": 1,
+                    },
+                ),
+                {"operation": "krab.instance-contract"},
             ),
             (
                 "krab.identity-add",
@@ -1914,6 +1972,34 @@ class CLITests(unittest.TestCase):
                     },
                 ),
                 {"sessions": [{"session_id": "ses_" + "1" * 32}]},
+            ),
+            (
+                "krab.claims",
+                [
+                    "krab",
+                    "claims",
+                    "local",
+                    "box-project",
+                    "--as-user",
+                    "agent_one",
+                    "--kind",
+                    "issue",
+                    "--external-id",
+                    "owner/repository#42",
+                ],
+                (
+                    "krab.claims",
+                    {
+                        "instance_name": "local",
+                        "krab_handle": "agent_one",
+                        "project_key": "box-project",
+                        "kind": "issue",
+                        "status": None,
+                        "assignee": None,
+                        "external_id": "owner/repository#42",
+                    },
+                ),
+                {"project_key": "box-project", "kind": "issue", "claims": []},
             ),
             (
                 "krab.session-create",
@@ -2044,6 +2130,8 @@ class CLITests(unittest.TestCase):
                     str(message_body),
                     "--completion-policy",
                     "receipt",
+                    "--in-reply-to",
+                    "itm_" + "2" * 32,
                     "--idempotency-key",
                     "mgb.item:send-1234",
                 ],
@@ -2059,6 +2147,7 @@ class CLITests(unittest.TestCase):
                         "body": "Private coordinator message",
                         "claim_id": None,
                         "completion_policy": "receipt",
+                        "in_reply_to_item_id": "itm_" + "2" * 32,
                         "idempotency_key": "mgb.item:send-1234",
                     },
                 ),
@@ -2804,10 +2893,12 @@ class CLITests(unittest.TestCase):
             "user": {"add": "add a local user"},
             "krab": {
                 "instance-add": "add a Krab origin",
+                "instance-contract": "select a Krab wire contract",
                 "identity-add": "verify and retain a Krab credential reference",
                 "activity": "read metadata-only project activity",
                 "projects": "list projects visible to one Krab identity",
                 "sessions": "list sessions visible in one Krab project",
+                "claims": "read one bounded Krab work-claim queue",
                 "session-create": "create a bounded Krab session",
                 "session-close": "close a terminal Krab session",
                 "inbox": "read one identity's bounded project inbox",

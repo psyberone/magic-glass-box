@@ -681,8 +681,19 @@ class ControlRoomTests(unittest.TestCase):
         self.assertEqual(snapshot["users"][0]["display_name"], "Local Operator")
         self.assertEqual(
             set(snapshot["krab_instances"][0]),
-            {"id", "name", "base_url", "created_at", "updated_at", "identities"},
+            {
+                "id",
+                "name",
+                "base_url",
+                "schema_contract",
+                "contract_version",
+                "created_at",
+                "updated_at",
+                "identities",
+            },
         )
+        self.assertEqual(snapshot["krab_instances"][0]["schema_contract"], 7)
+        self.assertEqual(snapshot["krab_instances"][0]["contract_version"], 1)
         self.assertEqual(
             set(snapshot["krab_instances"][0]["identities"][0]),
             {

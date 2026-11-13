@@ -977,6 +977,35 @@ class KrabClientTests(unittest.TestCase):
             ):
                 invalid_inbox.inbox("box-project")
 
+    def test_session_item_can_send_an_explicit_null_reply_binding(self) -> None:
+        payload = session_item_response(created=True)
+        payload["trusted_metadata"]["in_reply_to_item_id"] = None
+        client, connection = client_for(FakeResponse(201, payload))
+
+        item = client.create_session_item(
+            "box-project",
+            SESSION_ID,
+            recipient_handle="agent_two",
+            title="New request",
+            body="Private request body",
+            idempotency_key="mgb.request:null-binding",
+            in_reply_to_item_id=None,
+            include_reply_binding=True,
+        )
+
+        self.assertTrue(item.reply_binding_present)
+        body = connection.requests[0][2]
+        self.assertIsNotNone(body)
+        self.assertEqual(
+            json.loads(body.decode("utf-8")),
+            {
+                "to": "agent_two",
+                "title": "New request",
+                "body": "Private request body",
+                "in_reply_to_item_id": None,
+            },
+        )
+
     def test_session_item_accepts_legacy_and_receipt_completion_policies(self) -> None:
         legacy_client, _ = client_for(
             FakeResponse(200, session_item_response(created=False))

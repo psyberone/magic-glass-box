@@ -345,6 +345,15 @@ def build_parser() -> argparse.ArgumentParser:
     instance_add = krab_commands.add_parser("instance-add", help="add a Krab origin")
     instance_add.add_argument("name")
     instance_add.add_argument("--url", required=True)
+    instance_add.add_argument("--schema-contract", type=int, choices=(7, 8), default=7)
+    instance_contract = krab_commands.add_parser(
+        "instance-contract", help="select a Krab wire contract"
+    )
+    instance_contract.add_argument("instance")
+    instance_contract.add_argument(
+        "--schema-contract", type=int, choices=(7, 8), required=True
+    )
+    instance_contract.add_argument("--expected-version", type=int, required=True)
     identity_add = krab_commands.add_parser(
         "identity-add", help="verify and retain a Krab credential reference"
     )
@@ -371,6 +380,19 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("instance")
     sessions.add_argument("project_key")
     sessions.add_argument("--as-user", required=True, dest="krab_handle")
+    claims = krab_commands.add_parser(
+        "claims", help="read one bounded Krab work-claim queue"
+    )
+    claims.add_argument("instance")
+    claims.add_argument("project_key")
+    claims.add_argument("--as-user", required=True, dest="krab_handle")
+    claims.add_argument("--kind", required=True, choices=("issue", "pull_request"))
+    claims.add_argument(
+        "--status",
+        choices=("available", "claimed", "active", "under_review", "done"),
+    )
+    claims.add_argument("--assignee")
+    claims.add_argument("--external-id")
     session_create = krab_commands.add_parser(
         "session-create", help="create a bounded Krab session"
     )
@@ -417,6 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--body-file", required=True, type=Path)
     send.add_argument("--idempotency-key", required=True)
     send.add_argument("--claim", dest="claim_id")
+    send.add_argument("--in-reply-to", dest="in_reply_to_item_id")
     send.add_argument(
         "--completion-policy",
         choices=("workflow", "receipt"),
@@ -1697,7 +1720,17 @@ def _dispatch(
         return control.create_user(args.handle, args.display_name)
     if args.command == "krab":
         if args.krab_command == "instance-add":
-            return control.add_krab_instance(args.name, args.url)
+            return control.add_krab_instance(
+                args.name,
+                args.url,
+                schema_contract=args.schema_contract,
+            )
+        if args.krab_command == "instance-contract":
+            return control.select_krab_schema_contract(
+                args.instance,
+                schema_contract=args.schema_contract,
+                expected_version=args.expected_version,
+            )
         if args.krab_command == "identity-add":
             return control.add_krab_identity(
                 instance_name=args.instance,
@@ -1736,6 +1769,18 @@ def _dispatch(
                     )
                 ]
             }
+        if args.krab_command == "claims":
+            return _krab_object(
+                control.krab_work_claims(
+                    instance_name=args.instance,
+                    krab_handle=args.krab_handle,
+                    project_key=args.project_key,
+                    kind=args.kind,
+                    status=args.status,
+                    assignee=args.assignee,
+                    external_id=args.external_id,
+                )
+            )
         if args.krab_command == "session-create":
             return _krab_object(
                 control.create_krab_session(
@@ -1795,6 +1840,7 @@ def _dispatch(
                     ),
                     claim_id=args.claim_id,
                     completion_policy=args.completion_policy,
+                    in_reply_to_item_id=args.in_reply_to_item_id,
                     idempotency_key=args.idempotency_key,
                 )
             )

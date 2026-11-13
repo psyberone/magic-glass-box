@@ -1492,9 +1492,20 @@ class AttemptMigrationTests(unittest.TestCase):
 
             database = Database(path)
             user = database.create_user("operator", "Operator")
-            instance = database.create_krab_instance(
-                "Local Krab", "http://127.0.0.1:8765"
-            )
+            instance = {"id": "ksi_" + "0" * 32}
+            with closing(database.connect()) as connection:
+                connection.execute(
+                    "INSERT INTO krab_instances "
+                    "(id, name, base_url, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        instance["id"],
+                        "Local Krab",
+                        "http://127.0.0.1:8765",
+                        "2026-10-16T12:00:00+00:00",
+                        "2026-10-16T12:00:00+00:00",
+                    ),
+                )
             identity = database.store_krab_identity(
                 instance["id"],
                 KrabIdentity("usr_" + "1" * 32, "agent_one", 1),

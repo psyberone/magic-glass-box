@@ -3279,9 +3279,9 @@ themselves.
 
 ## Cross-project track: Imitation Krab 0.7.0 consumer integration
 
-**Status: checkpoints 1 and 2 complete after bounded IK contract review; exact
-0.7.0 candidate `6a8212e` passes the cross-version proof; schema-8 activation
-and IK deployment remain deliberately held**
+**Status: all three consumer checkpoints implemented after bounded IK contract
+review; exact 0.7.0 candidate `6a8212e` passes the cross-version proof;
+production schema-8 selection and IK deployment remain deliberately held**
 
 This is a parallel compatibility track, not a new MGB milestone and not a
 reason to compress M19-M24. Imitation Krab owns the transport contract in its
@@ -3371,6 +3371,27 @@ and exact/no-match/project/kind claim isolation. No contract mismatch was found,
 and neither the proof nor this checkpoint activates or deploys schema 8. The
 serial quality gate passes 1,767 tests at 87% aggregate branch-aware coverage
 with clean Ruff format and lint checks.
+
+Checkpoint 3 records a schema contract and optimistic contract version on each
+Krab instance. Schema 54 migrates every existing registration to schema 7 and
+backfills an immutable initial selection event; later 7↔8 selections append a
+versioned event and are projected into the control room. The coordinator CLI
+can select the contract explicitly, create a reply, and query an exact opaque
+external ID. Under schema 7 MGB omits reply metadata, refuses reply creation
+and exact-ID filters locally, and accepts legacy omission while rejecting a
+present contradictory response link. Under schema 8 MGB always writes the
+reply key (explicit null for a new item), requires its presence on private
+item and inbox shapes, sends exact links for replies, and does not downgrade
+or retry. Interaction requests, answer acceptance, and response rereads use
+the same per-instance selection. No registered instance was advanced to
+schema 8 by this implementation work. The serial quality gate passes 1,773
+tests at 87% aggregate branch-aware coverage with clean Ruff format and lint
+checks. The focused final-code mutation campaign over explicit-null transport,
+claim-filter forwarding, and contract-event projection initially killed 20 of
+24 mutants. Survivor-driven assertions bound the status and assignee filters
+and killed both semantic survivors on direct replay, for an effective 22/24
+(91.67%). The two remaining mutants only change SQLite keyword and identifier
+casing.
 
 **Exit proof:** the MGB and IK developers accept one affected-surface list,
 compatibility matrix, and decision log; the schema-7 path still passes; IK's

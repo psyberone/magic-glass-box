@@ -249,9 +249,22 @@ class CatalogStorage:
                 raise ConflictError("provider grant could not be revoked") from exc
         return self.get_provider_grant(name)
 
-    def create_krab_instance(self, name: str, base_url: str) -> dict[str, Any]:
+    @staticmethod
+    def _krab_schema_contract(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value not in {7, 8}:
+            raise ValidationError("schema_contract must be 7 or 8")
+        return value
+
+    def create_krab_instance(
+        self,
+        name: str,
+        base_url: str,
+        *,
+        schema_contract: int = 7,
+    ) -> dict[str, Any]:
         name = validate_name(name, field="instance name")
         _, _, normalized_url = validate_base_url(base_url)
+        schema_contract = self._krab_schema_contract(schema_contract)
         instance_id = self.new_id("ksi")
         now = self.now()
         try:
@@ -259,9 +272,15 @@ class CatalogStorage:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     "INSERT INTO krab_instances "
-                    "(id, name, base_url, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (instance_id, name, normalized_url, now, now),
+                    "(id, name, base_url, schema_contract, contract_version, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                    (instance_id, name, normalized_url, schema_contract, now, now),
+                )
+                connection.execute(
+                    "INSERT INTO krab_instance_contract_events "
+                    "(krab_instance_id, sequence, from_schema_contract, "
+                    "to_schema_contract, created_at) VALUES (?, 1, NULL, ?, ?)",
+                    (instance_id, schema_contract, now),
                 )
                 connection.commit()
         except sqlite3.IntegrityError as exc:
@@ -272,13 +291,102 @@ class CatalogStorage:
         name = validate_name(name, field="instance name")
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT id, name, base_url, created_at, updated_at "
+                "SELECT id, name, base_url, schema_contract, contract_version, "
+                "created_at, updated_at "
                 "FROM krab_instances WHERE name = ?",
                 (name,),
             ).fetchone()
         if row is None:
             raise NotFoundError(f"Krab instance not found: {name}")
         return dict(row)
+
+    def select_krab_schema_contract(
+        self,
+        name: str,
+        *,
+        schema_contract: int,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        name = validate_name(name, field="instance name")
+        schema_contract = self._krab_schema_contract(schema_contract)
+        if (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 1
+        ):
+            raise ValidationError("expected_version must be a positive integer")
+        now = self.now()
+        with self._connection() as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT id, schema_contract, contract_version "
+                    "FROM krab_instances WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                if current is None:
+                    raise NotFoundError(f"Krab instance not found: {name}")
+                if current["contract_version"] != expected_version:
+                    raise ConcurrentUpdateError(
+                        "Krab schema contract version is "
+                        f"{current['contract_version']}, expected {expected_version}"
+                    )
+                if current["schema_contract"] == schema_contract:
+                    raise ConflictError(
+                        f"Krab schema contract {schema_contract} is already selected"
+                    )
+                next_version = expected_version + 1
+                cursor = connection.execute(
+                    "UPDATE krab_instances SET schema_contract = ?, "
+                    "contract_version = ?, updated_at = ? "
+                    "WHERE id = ? AND contract_version = ?",
+                    (
+                        schema_contract,
+                        next_version,
+                        now,
+                        current["id"],
+                        expected_version,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise ConcurrentUpdateError(
+                        "Krab schema contract changed concurrently"
+                    )
+                connection.execute(
+                    "INSERT INTO krab_instance_contract_events "
+                    "(krab_instance_id, sequence, from_schema_contract, "
+                    "to_schema_contract, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        current["id"],
+                        next_version,
+                        current["schema_contract"],
+                        schema_contract,
+                        now,
+                    ),
+                )
+                connection.commit()
+            except (NotFoundError, ConcurrentUpdateError, ConflictError):
+                connection.rollback()
+                raise
+        return self.get_krab_instance(name)
+
+    def list_krab_schema_contract_events(
+        self, instance_id: str
+    ) -> list[dict[str, Any]]:
+        instance_id = require_string(instance_id, field="instance_id", max_bytes=128)
+        with self._connection() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM krab_instances WHERE id = ?", (instance_id,)
+            ).fetchone()
+            if exists is None:
+                raise NotFoundError(f"Krab instance not found: {instance_id}")
+            rows = connection.execute(
+                "SELECT sequence, from_schema_contract, to_schema_contract, "
+                "created_at FROM krab_instance_contract_events "
+                "WHERE krab_instance_id = ? ORDER BY sequence",
+                (instance_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def store_krab_identity(
         self,

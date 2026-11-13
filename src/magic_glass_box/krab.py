@@ -1416,6 +1416,7 @@ class KrabClient:
         claim_id: str | None = None,
         completion_policy: str = "workflow",
         in_reply_to_item_id: str | None = None,
+        include_reply_binding: bool = False,
     ) -> SessionItem:
         try:
             key = validate_project_key(project_key)
@@ -1437,6 +1438,8 @@ class KrabClient:
             or completion_policy not in COMPLETION_POLICIES
         ):
             raise KrabError("invalid completion policy")
+        if not isinstance(include_reply_binding, bool):
+            raise KrabError("include_reply_binding must be a boolean")
         request: dict[str, Any] = {
             "to": recipient,
             "title": request_title,
@@ -1454,6 +1457,8 @@ class KrabClient:
                 )
             except ValueError as exc:
                 raise KrabError(str(exc)) from exc
+        elif include_reply_binding:
+            request["in_reply_to_item_id"] = None
         if completion_policy != "workflow":
             request["completion_policy"] = completion_policy
         response = self._request(

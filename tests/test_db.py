@@ -29,6 +29,7 @@ from magic_glass_box.domain import (
 )
 from magic_glass_box.krab import KrabIdentity
 from magic_glass_box.storage.schema import (
+    SCHEMA_V53,
     WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA,
 )
 
@@ -97,6 +98,135 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(
             datetime.fromisoformat(Database.now()).utcoffset(),
             timedelta(0),
+        )
+
+    def test_krab_schema_contract_selection_is_explicit_versioned_and_audited(
+        self,
+    ) -> None:
+        self.assertEqual(self.instance["schema_contract"], 7)
+        self.assertEqual(self.instance["contract_version"], 1)
+        self.assertEqual(
+            self.database.list_krab_schema_contract_events(self.instance["id"]),
+            [
+                {
+                    "sequence": 1,
+                    "from_schema_contract": None,
+                    "to_schema_contract": 7,
+                    "created_at": self.instance["created_at"],
+                }
+            ],
+        )
+
+        schema_eight = self.database.create_krab_instance(
+            "Candidate Krab",
+            "http://127.0.0.1:8766",
+            schema_contract=8,
+        )
+        self.assertEqual(
+            (schema_eight["schema_contract"], schema_eight["contract_version"]),
+            (8, 1),
+        )
+
+        selected = self.database.select_krab_schema_contract(
+            "Local Krab",
+            schema_contract=8,
+            expected_version=1,
+        )
+        self.assertEqual(
+            (selected["schema_contract"], selected["contract_version"]),
+            (8, 2),
+        )
+        events = self.database.list_krab_schema_contract_events(self.instance["id"])
+        self.assertEqual(
+            [
+                (
+                    event["sequence"],
+                    event["from_schema_contract"],
+                    event["to_schema_contract"],
+                )
+                for event in events
+            ],
+            [(1, None, 7), (2, 7, 8)],
+        )
+        with self.database.connect() as connection:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                connection.execute(
+                    "UPDATE krab_instance_contract_events "
+                    "SET to_schema_contract = 7 WHERE krab_instance_id = ?",
+                    (self.instance["id"],),
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                connection.execute(
+                    "DELETE FROM krab_instance_contract_events "
+                    "WHERE krab_instance_id = ?",
+                    (self.instance["id"],),
+                )
+
+        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 2"):
+            self.database.select_krab_schema_contract(
+                "Local Krab",
+                schema_contract=7,
+                expected_version=1,
+            )
+        with self.assertRaisesRegex(ConflictError, "already selected"):
+            self.database.select_krab_schema_contract(
+                "Local Krab",
+                schema_contract=8,
+                expected_version=2,
+            )
+        for invalid in (True, 6, 9, "8"):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValidationError, "schema_contract"),
+            ):
+                self.database.create_krab_instance(
+                    "Invalid Contract",
+                    "http://127.0.0.1:8767",
+                    schema_contract=invalid,  # type: ignore[arg-type]
+                )
+
+    def test_schema_53_migration_defaults_existing_krab_instances_to_seven(
+        self,
+    ) -> None:
+        path = Path(self.temporary.name) / "schema-53.db"
+        connection = sqlite3.connect(path)
+        try:
+            Database._execute_statements(connection, SCHEMA_V53)
+            connection.execute(
+                "INSERT INTO krab_instances "
+                "(id, name, base_url, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    "ksi_" + "7" * 32,
+                    "Legacy Krab",
+                    "http://127.0.0.1:8777",
+                    "2026-11-13T12:00:00+00:00",
+                    "2026-11-13T12:00:00+00:00",
+                ),
+            )
+            connection.execute("PRAGMA user_version = 53")
+            connection.commit()
+        finally:
+            connection.close()
+        os.chmod(path, 0o600)
+
+        migrated = Database(path)
+        self.assertEqual(migrated.initialize()["schema_version"], SCHEMA_VERSION)
+        instance = migrated.get_krab_instance("Legacy Krab")
+        self.assertEqual(
+            (instance["schema_contract"], instance["contract_version"]),
+            (7, 1),
+        )
+        self.assertEqual(
+            migrated.list_krab_schema_contract_events(instance["id"]),
+            [
+                {
+                    "sequence": 1,
+                    "from_schema_contract": None,
+                    "to_schema_contract": 7,
+                    "created_at": "2026-11-13T12:00:00+00:00",
+                }
+            ],
         )
 
     def test_database_directory_error_does_not_misidentify_a_symlink(self) -> None:

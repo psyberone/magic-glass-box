@@ -334,7 +334,8 @@ class ControlRoom:
             for row in user_rows
         ]
         instance_rows = connection.execute(
-            "SELECT id, name, base_url, created_at, updated_at "
+            "SELECT id, name, base_url, schema_contract, contract_version, "
+            "created_at, updated_at "
             "FROM krab_instances ORDER BY name"
         ).fetchall()
         instances = [

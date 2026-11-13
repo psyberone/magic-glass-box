@@ -4,6 +4,19 @@ import sqlite3
 
 
 def downgrade_workflow_policy_activation(connection: sqlite3.Connection) -> None:
+    krab_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(krab_instances)")
+    }
+    if "schema_contract" in krab_columns:
+        connection.executescript(
+            """
+            DROP TRIGGER IF EXISTS krab_instance_contract_event_immutable_delete;
+            DROP TRIGGER IF EXISTS krab_instance_contract_event_immutable_update;
+            DROP TABLE IF EXISTS krab_instance_contract_events;
+            ALTER TABLE krab_instances DROP COLUMN contract_version;
+            ALTER TABLE krab_instances DROP COLUMN schema_contract;
+            """
+        )
     attempt_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(run_attempts)")
     }

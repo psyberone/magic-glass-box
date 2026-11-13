@@ -97,6 +97,7 @@ from .krab import (
     KrabSession,
     SessionCloseReceipt,
     SessionItem,
+    WorkClaimPage,
 )
 from .provider import (
     ProviderAmbiguousError,
@@ -1146,8 +1147,25 @@ class ControlPlane:
     ) -> dict[str, Any]:
         return self.database.create_user(handle, display_name or handle)
 
-    def add_krab_instance(self, name: str, base_url: str) -> dict[str, Any]:
-        return self.database.create_krab_instance(name, base_url)
+    def add_krab_instance(
+        self, name: str, base_url: str, *, schema_contract: int = 7
+    ) -> dict[str, Any]:
+        return self.database.create_krab_instance(
+            name, base_url, schema_contract=schema_contract
+        )
+
+    def select_krab_schema_contract(
+        self,
+        instance_name: str,
+        *,
+        schema_contract: int,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        return self.database.select_krab_schema_contract(
+            instance_name,
+            schema_contract=schema_contract,
+            expected_version=expected_version,
+        )
 
     def add_krab_identity(
         self,
@@ -3131,7 +3149,7 @@ class ControlPlane:
             raise NotFoundError(
                 "recipient Krab identity has no active bound local user"
             )
-        _, agent, client = self._authenticated_client(
+        instance, agent, client = self._authenticated_client(
             route["krab_instance_name"], route["agent_krab_handle"]
         )
         request: dict[str, Any] = {
@@ -3142,6 +3160,9 @@ class ControlPlane:
         }
         if route["krab_claim_id"] is not None:
             request["claim_id"] = route["krab_claim_id"]
+        if instance["schema_contract"] == 8:
+            request["in_reply_to_item_id"] = None
+            request["include_reply_binding"] = True
         item = client.create_session_item(
             route["project_key"], route["krab_session_id"], **request
         )
@@ -3154,7 +3175,11 @@ class ControlPlane:
             item_id=None,
             created=True,
         )
-        self._verify_interaction_reply_binding(item, expected_item_id=None)
+        self._verify_interaction_reply_binding(
+            item,
+            expected_item_id=None,
+            require_presence=instance["schema_contract"] == 8,
+        )
         expected_claim_id = route["krab_claim_id"]
         actual_claim_id = (
             item.work_claim.claim_id if item.work_claim is not None else None
@@ -3245,7 +3270,7 @@ class ControlPlane:
         route = self.database.get_run_transport(interaction["run_id"])
         if route["krab_session_id"] is None:
             raise ConflictError("run has no Krab session")
-        _, agent, client = self._authenticated_client(
+        instance, agent, client = self._authenticated_client(
             route["krab_instance_name"], route["agent_krab_handle"]
         )
         request_item = client.get_session_item(
@@ -3262,7 +3287,12 @@ class ControlPlane:
             item_id=interaction["request_item_id"],
             created=False,
         )
-        self._verify_interaction_reply_binding(request_item, expected_item_id=None)
+        require_reply_binding = instance["schema_contract"] == 8
+        self._verify_interaction_reply_binding(
+            request_item,
+            expected_item_id=None,
+            require_presence=require_reply_binding,
+        )
         item = client.get_session_item(
             route["project_key"], route["krab_session_id"], response_item_id
         )
@@ -3279,6 +3309,7 @@ class ControlPlane:
         self._verify_interaction_reply_binding(
             item,
             expected_item_id=interaction["request_item_id"],
+            require_presence=require_reply_binding,
         )
         request_sequence = self._interaction_item_creation_sequence(request_item)
         response_sequence = self._interaction_item_creation_sequence(item)
@@ -3318,7 +3349,7 @@ class ControlPlane:
         route = self.database.get_run_transport(run_id)
         if route["krab_session_id"] is None:
             raise ConflictError("run has no Krab session")
-        _, agent, client = self._authenticated_client(
+        instance, agent, client = self._authenticated_client(
             route["krab_instance_name"], route["agent_krab_handle"]
         )
         response_item_id = interaction["response_item_id"]
@@ -3337,6 +3368,7 @@ class ControlPlane:
         self._verify_interaction_reply_binding(
             item,
             expected_item_id=interaction["request_item_id"],
+            require_presence=instance["schema_contract"] == 8,
         )
         return AcceptedInteractionResponse(
             interaction_id=interaction["id"],
@@ -3423,14 +3455,18 @@ class ControlPlane:
         limit: int = 50,
         wait: int = 0,
     ) -> InboxPage:
-        _, _, client = self._authenticated_client(instance_name, krab_handle)
-        return client.inbox(
+        instance, _, client = self._authenticated_client(instance_name, krab_handle)
+        page = client.inbox(
             project_key,
             after=after,
             unread=unread,
             limit=limit,
             wait=wait,
         )
+        if instance["schema_contract"] == 8:
+            for event in page.events:
+                self._require_private_reply_binding(event)
+        return page
 
     def ack_krab_inbox(
         self,
@@ -3461,17 +3497,57 @@ class ControlPlane:
         idempotency_key: str,
         claim_id: str | None = None,
         completion_policy: str = "workflow",
+        in_reply_to_item_id: str | None = None,
     ) -> SessionItem:
-        _, _, client = self._authenticated_client(instance_name, krab_handle)
-        return client.create_session_item(
+        instance, _, client = self._authenticated_client(instance_name, krab_handle)
+        schema_contract = instance["schema_contract"]
+        if schema_contract == 7 and in_reply_to_item_id is not None:
+            raise ConflictError("Krab schema contract 7 does not permit reply creation")
+        request: dict[str, Any] = {
+            "recipient_handle": recipient_handle,
+            "title": title,
+            "body": body,
+            "idempotency_key": idempotency_key,
+            "claim_id": claim_id,
+            "completion_policy": completion_policy,
+        }
+        if schema_contract == 8:
+            request["in_reply_to_item_id"] = in_reply_to_item_id
+            request["include_reply_binding"] = True
+        item = client.create_session_item(
             project_key,
             session_id,
-            recipient_handle=recipient_handle,
-            title=title,
-            body=body,
-            idempotency_key=idempotency_key,
-            claim_id=claim_id,
-            completion_policy=completion_policy,
+            **request,
+        )
+        self._verify_interaction_reply_binding(
+            item,
+            expected_item_id=in_reply_to_item_id,
+            require_presence=schema_contract == 8,
+        )
+        return item
+
+    def krab_work_claims(
+        self,
+        *,
+        instance_name: str,
+        krab_handle: str,
+        project_key: str,
+        kind: str,
+        status: str | None = None,
+        assignee: str | None = None,
+        external_id: str | None = None,
+    ) -> WorkClaimPage:
+        instance, _, client = self._authenticated_client(instance_name, krab_handle)
+        if instance["schema_contract"] == 7 and external_id is not None:
+            raise ConflictError(
+                "Krab schema contract 7 does not permit exact external-ID queries"
+            )
+        return client.work_claims(
+            project_key,
+            kind=kind,
+            status=status,
+            assignee=assignee,
+            external_id=external_id,
         )
 
     def get_krab_item(
@@ -3483,8 +3559,11 @@ class ControlPlane:
         session_id: str,
         item_id: str,
     ) -> SessionItem:
-        _, _, client = self._authenticated_client(instance_name, krab_handle)
-        return client.get_session_item(project_key, session_id, item_id)
+        instance, _, client = self._authenticated_client(instance_name, krab_handle)
+        item = client.get_session_item(project_key, session_id, item_id)
+        if instance["schema_contract"] == 8:
+            self._require_private_reply_binding(item)
+        return item
 
     def change_krab_item_status(
         self,
@@ -3499,8 +3578,8 @@ class ControlPlane:
         note: str | None,
         idempotency_key: str,
     ) -> SessionItem:
-        _, _, client = self._authenticated_client(instance_name, krab_handle)
-        return client.change_session_item_status(
+        instance, _, client = self._authenticated_client(instance_name, krab_handle)
+        item = client.change_session_item_status(
             project_key,
             session_id,
             item_id,
@@ -3509,6 +3588,9 @@ class ControlPlane:
             note=note,
             idempotency_key=idempotency_key,
         )
+        if instance["schema_contract"] == 8:
+            self._require_private_reply_binding(item)
+        return item
 
     def _authenticated_client(
         self,
@@ -3531,6 +3613,11 @@ class ControlPlane:
             instance["id"], actual, stored["credential_ref"]
         )
         return instance, refreshed, client
+
+    @staticmethod
+    def _require_private_reply_binding(item: Any) -> None:
+        if not item.reply_binding_present:
+            raise KrabError("private Krab response is missing required reply binding")
 
     @staticmethod
     def _verify_interaction_item(
@@ -3584,8 +3671,13 @@ class ControlPlane:
 
     @staticmethod
     def _verify_interaction_reply_binding(
-        item: SessionItem, *, expected_item_id: str | None
+        item: SessionItem,
+        *,
+        expected_item_id: str | None,
+        require_presence: bool = False,
     ) -> None:
+        if require_presence and not item.reply_binding_present:
+            raise KrabError("interaction item is missing required reply binding")
         if item.reply_binding_present and item.in_reply_to_item_id != expected_item_id:
             raise KrabError("interaction item has an unexpected reply binding")
 

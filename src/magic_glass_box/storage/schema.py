@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-SCHEMA_VERSION = 53
+SCHEMA_VERSION = 54
 STATE_DIRECTORY_NAME = "magic-glass-box"
 DATABASE_FILENAME = "control-plane.db"
 LEGACY_STATE_DIRECTORY_NAME = "hexadecapus"
@@ -7067,6 +7067,50 @@ BEGIN
 END;
 """
 
+KRAB_SCHEMA_CONTRACT_SCHEMA = """
+ALTER TABLE krab_instances ADD COLUMN schema_contract INTEGER NOT NULL DEFAULT 7
+    CHECK (schema_contract IN (7, 8));
+ALTER TABLE krab_instances ADD COLUMN contract_version INTEGER NOT NULL DEFAULT 1
+    CHECK (contract_version >= 1);
+
+CREATE TABLE krab_instance_contract_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    krab_instance_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    from_schema_contract INTEGER CHECK (from_schema_contract IN (7, 8)),
+    to_schema_contract INTEGER NOT NULL CHECK (to_schema_contract IN (7, 8)),
+    created_at TEXT NOT NULL,
+    UNIQUE (krab_instance_id, sequence),
+    FOREIGN KEY (krab_instance_id)
+        REFERENCES krab_instances(id) ON DELETE RESTRICT,
+    CHECK (
+        (sequence = 1 AND from_schema_contract IS NULL)
+        OR (sequence > 1 AND from_schema_contract IS NOT NULL)
+    ),
+    CHECK (
+        from_schema_contract IS NULL
+        OR from_schema_contract != to_schema_contract
+    )
+) STRICT;
+
+INSERT INTO krab_instance_contract_events (
+    krab_instance_id, sequence, from_schema_contract,
+    to_schema_contract, created_at
+)
+SELECT id, 1, NULL, 7, created_at FROM krab_instances;
+
+CREATE TRIGGER krab_instance_contract_event_immutable_update
+BEFORE UPDATE ON krab_instance_contract_events
+BEGIN
+    SELECT RAISE(ABORT, 'Krab contract events are immutable');
+END;
+CREATE TRIGGER krab_instance_contract_event_immutable_delete
+BEFORE DELETE ON krab_instance_contract_events
+BEGIN
+    SELECT RAISE(ABORT, 'Krab contract events are immutable');
+END;
+"""
+
 SCHEMA_V37 = (
     SCHEMA_V1
     + INTERACTION_SCHEMA
@@ -7126,7 +7170,8 @@ SCHEMA_V49 = SCHEMA_V48 + WORKFLOW_CLOSEOUT_SCHEMA
 SCHEMA_V50 = SCHEMA_V49 + WORKFLOW_CORRECTION_CEILING_EXTENSION_SCHEMA
 SCHEMA_V51 = SCHEMA_V50 + WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA
 SCHEMA_V52 = SCHEMA_V51 + WORKFLOW_ACCEPTED_CONTRACT_RECONCILIATION_SCHEMA
-SCHEMA = SCHEMA_V52 + ATTEMPT_FAILURE_CLASS_SCHEMA
+SCHEMA_V53 = SCHEMA_V52 + ATTEMPT_FAILURE_CLASS_SCHEMA
+SCHEMA = SCHEMA_V53 + KRAB_SCHEMA_CONTRACT_SCHEMA
 MIGRATIONS = {
     1: INTERACTION_SCHEMA,
     2: WORK_ITEM_SCHEMA,
@@ -7180,4 +7225,5 @@ MIGRATIONS = {
     50: WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA,
     51: WORKFLOW_ACCEPTED_CONTRACT_RECONCILIATION_SCHEMA,
     52: ATTEMPT_FAILURE_CLASS_SCHEMA,
+    53: KRAB_SCHEMA_CONTRACT_SCHEMA,
 }

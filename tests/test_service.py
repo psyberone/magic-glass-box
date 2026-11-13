@@ -4,11 +4,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from magic_glass_box.credentials import PrivateFileCredentialResolver
-from magic_glass_box.db import Database
+from magic_glass_box.db import ConflictError, Database
 from magic_glass_box.domain import (
     AgentProfileSpec,
     ProjectContext,
@@ -25,6 +26,7 @@ from magic_glass_box.krab import (
     KrabProject,
     KrabSession,
     SessionCloseReceipt,
+    WorkClaimPage,
 )
 from magic_glass_box.service import (
     ControlPlane,
@@ -105,7 +107,11 @@ class FakeKrabClient:
         self.coordinator_calls.append(
             ("create_session_item", (project_key, session_id), kwargs)
         )
-        return {"kind": "sent"}
+        return SimpleNamespace(
+            kind="sent",
+            reply_binding_present=False,
+            in_reply_to_item_id=None,
+        )
 
     def get_session_item(
         self, project_key: str, session_id: str, item_id: str
@@ -456,7 +462,7 @@ class ControlPlaneTests(unittest.TestCase):
             completion_policy="workflow",
             **auth,
         )
-        self.assertEqual(sent, {"kind": "sent"})
+        self.assertEqual(sent.kind, "sent")
 
         shown = self.control.get_krab_item(
             project_key="box-project",
@@ -496,6 +502,136 @@ class ControlPlaneTests(unittest.TestCase):
                 )
             ],
         )
+
+    def test_selected_contract_gates_schema_eight_coordinator_surfaces(self) -> None:
+        self.control.add_krab_identity(
+            instance_name="Local Krab", credential_path=self.token_path
+        )
+        auth = {
+            "instance_name": "Local Krab",
+            "krab_handle": "agent_one",
+        }
+        with self.assertRaisesRegex(ConflictError, "contract 7"):
+            self.control.send_krab_item(
+                project_key="box-project",
+                session_id="ses_" + "3" * 32,
+                recipient_handle="agent_two",
+                title="Reply",
+                body="Private reply",
+                idempotency_key="mgb.item:reply-1234",
+                in_reply_to_item_id="itm_" + "4" * 32,
+                **auth,
+            )
+        with self.assertRaisesRegex(ConflictError, "contract 7"):
+            self.control.krab_work_claims(
+                project_key="box-project",
+                kind="issue",
+                external_id="owner/repository#42",
+                **auth,
+            )
+
+        legacy_client = FakeKrabClient(self.identity, (self.project,))
+        legacy_client.create_session_item = mock.Mock(  # type: ignore[method-assign]
+            return_value=SimpleNamespace(
+                reply_binding_present=True,
+                in_reply_to_item_id="itm_" + "9" * 32,
+            )
+        )
+        self.control.client_factory = lambda _url, _token: legacy_client
+        with self.assertRaisesRegex(KrabError, "unexpected reply binding"):
+            self.control.send_krab_item(
+                project_key="box-project",
+                session_id="ses_" + "3" * 32,
+                recipient_handle="agent_two",
+                title="Request",
+                body="Private request",
+                idempotency_key="mgb.item:legacy-1234",
+                **auth,
+            )
+
+        selected = self.control.select_krab_schema_contract(
+            "Local Krab", schema_contract=8, expected_version=1
+        )
+        self.assertEqual(selected["schema_contract"], 8)
+        client = FakeKrabClient(self.identity, (self.project,))
+        linked_item = SimpleNamespace(
+            reply_binding_present=True,
+            in_reply_to_item_id="itm_" + "4" * 32,
+        )
+        client.create_session_item = mock.Mock(return_value=linked_item)  # type: ignore[method-assign]
+        client.work_claims = mock.Mock(  # type: ignore[attr-defined]
+            return_value=WorkClaimPage("box-project", "issue", ())
+        )
+        self.control.client_factory = lambda _url, _token: client
+
+        sent = self.control.send_krab_item(
+            project_key="box-project",
+            session_id="ses_" + "3" * 32,
+            recipient_handle="agent_two",
+            title="Reply",
+            body="Private reply",
+            idempotency_key="mgb.item:reply-5678",
+            in_reply_to_item_id="itm_" + "4" * 32,
+            **auth,
+        )
+        self.assertIs(sent, linked_item)
+        client.create_session_item.assert_called_once_with(
+            "box-project",
+            "ses_" + "3" * 32,
+            recipient_handle="agent_two",
+            title="Reply",
+            body="Private reply",
+            idempotency_key="mgb.item:reply-5678",
+            claim_id=None,
+            completion_policy="workflow",
+            in_reply_to_item_id="itm_" + "4" * 32,
+            include_reply_binding=True,
+        )
+        page = self.control.krab_work_claims(
+            project_key="box-project",
+            kind="issue",
+            status="claimed",
+            assignee="agent_one",
+            external_id="owner/repository#42",
+            **auth,
+        )
+        self.assertEqual(page.claims, ())
+        client.work_claims.assert_called_once_with(
+            "box-project",
+            kind="issue",
+            status="claimed",
+            assignee="agent_one",
+            external_id="owner/repository#42",
+        )
+
+        client.create_session_item = mock.Mock(  # type: ignore[method-assign]
+            return_value=SimpleNamespace(
+                reply_binding_present=False,
+                in_reply_to_item_id=None,
+            )
+        )
+        with self.assertRaisesRegex(KrabError, "required reply binding"):
+            self.control.send_krab_item(
+                project_key="box-project",
+                session_id="ses_" + "3" * 32,
+                recipient_handle="agent_two",
+                title="Request",
+                body="Private request",
+                idempotency_key="mgb.item:request-5678",
+                **auth,
+            )
+        client.inbox = mock.Mock(  # type: ignore[method-assign]
+            return_value=InboxPage(
+                "box-project",
+                0,
+                7,
+                0,
+                False,
+                (SimpleNamespace(reply_binding_present=False),),
+            )
+        )
+        with self.assertRaisesRegex(KrabError, "required reply binding"):
+            self.control.krab_inbox(project_key="box-project", **auth)
 
     def test_work_item_lifecycle_resolves_operator_handles(self) -> None:
         database = mock.Mock()

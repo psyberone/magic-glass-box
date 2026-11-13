@@ -543,6 +543,64 @@ class InteractionTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(KrabError, "reply binding"):
             self.control.read_interaction_response(run["id"], opened["id"])
 
+    def test_schema_eight_requires_and_sends_private_reply_metadata(self) -> None:
+        self.database.select_krab_schema_contract(
+            "Local Krab", schema_contract=8, expected_version=1
+        )
+        self.client.request_item = replace(
+            self.client.request_item,
+            reply_binding_present=True,
+            in_reply_to_item_id=None,
+        )
+        self.client.response_item = replace(
+            self.client.response_item,
+            reply_binding_present=True,
+            in_reply_to_item_id=REQUEST_ITEM_ID,
+        )
+        run = self.running_run()
+
+        opened = self.open_interaction(run)
+
+        self.assertEqual(
+            self.client.create_calls[-1][2],
+            {
+                "recipient_handle": "reviewer",
+                "title": "Approval needed",
+                "body": "SECRET QUESTION BODY",
+                "idempotency_key": "mgb.request:1234",
+                "in_reply_to_item_id": None,
+                "include_reply_binding": True,
+            },
+        )
+        accepted = self.control.accept_interaction_response(
+            opened["id"],
+            response_item_id=RESPONSE_ITEM_ID,
+            expected_version=opened["version"],
+        )
+        self.assertEqual(accepted.response_item_id, RESPONSE_ITEM_ID)
+
+    def test_schema_eight_rejects_missing_private_reply_metadata(self) -> None:
+        self.database.select_krab_schema_contract(
+            "Local Krab", schema_contract=8, expected_version=1
+        )
+        run = self.running_run()
+
+        with self.assertRaisesRegex(KrabError, "required reply binding"):
+            self.open_interaction(run)
+
+        self.client.request_item = replace(
+            self.client.request_item,
+            reply_binding_present=True,
+            in_reply_to_item_id=None,
+        )
+        opened = self.open_interaction(run)
+        with self.assertRaisesRegex(KrabError, "required reply binding"):
+            self.control.accept_interaction_response(
+                opened["id"],
+                response_item_id=RESPONSE_ITEM_ID,
+                expected_version=opened["version"],
+            )
+
     def test_inactive_bound_user_cannot_answer_an_interaction(self) -> None:
         run = self.running_run()
         opened = self.open_interaction(run)

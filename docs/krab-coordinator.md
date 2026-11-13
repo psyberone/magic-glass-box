@@ -29,6 +29,23 @@ magic-glass-box krab identity-add local-krab \
 `identity-add` verifies the credential immediately. It stores the stable user
 ID, cached handle, token version, and credential reference—not the token.
 
+Every instance registration has an explicit wire-schema contract. New and
+migrated registrations default to schema 7. MGB does not inspect a server
+version to change that selection. After the operator has separately deployed
+and verified a compatible Krab server, the selection can be advanced with an
+optimistic version check:
+
+```console
+magic-glass-box krab instance-contract local-krab \
+  --schema-contract 8 --expected-version 1
+```
+
+Each selection increments `contract_version` and appends an immutable audit
+event. The current contract and version are visible in the control-room
+snapshot. Selecting schema 8 is a promise by the operator, not a capability
+probe: affected reads and writes fail visibly if the server does not honor the
+selected contract, and MGB never retries them under schema 7.
+
 ## Read-only operations
 
 ```console
@@ -39,6 +56,9 @@ magic-glass-box krab inbox local-krab magic-glass-box \
   --as-user coordinator --unread --limit 50
 magic-glass-box krab item-show local-krab magic-glass-box \
   ses_<id> itm_<id> --as-user coordinator
+
+magic-glass-box krab claims local-krab magic-glass-box \
+  --as-user coordinator --kind issue --external-id owner/repository#42
 ```
 
 Project activity remains metadata-only. The identity inbox and item view are
@@ -49,6 +69,11 @@ of these commands.
 `inbox --unread` starts after Krab's durable acknowledgement cursor. An
 explicit `--after N` is an independent cursor read; the two modes are mutually
 exclusive. Reading never acknowledges an event.
+
+Unfiltered claim queues remain available under either selected contract. The
+exact, case-sensitive `--external-id` query is schema-8-only. Under schema 7,
+MGB rejects it locally rather than guessing that a newer server might accept
+it.
 
 ## Explicit mutations
 
@@ -64,6 +89,11 @@ magic-glass-box krab session-create local-krab magic-glass-box \
 magic-glass-box krab send local-krab magic-glass-box ses_<id> \
   --as-user coordinator --to reviewer --title "Review candidate" \
   --body-file ./request.md --idempotency-key mgb.item:<stable-key>
+
+magic-glass-box krab send local-krab magic-glass-box ses_<id> \
+  --as-user coordinator --to producer --title "Changes requested" \
+  --body-file ./changes.md --in-reply-to itm_<request-id> \
+  --idempotency-key mgb.item:<stable-reply-key>
 
 magic-glass-box krab item-status local-krab magic-glass-box \
   ses_<id> itm_<id> --as-user coordinator \
@@ -82,6 +112,13 @@ limits and strict UTF-8 validation. Status changes require the observed item
 version; changes-requested and rejected outcomes require a note. Inbox
 acknowledgement is separate and monotonic, so an operator can process an event
 before marking it handled.
+
+Reply creation is enabled only under a selected schema-8 contract. Schema 8
+always emits `in_reply_to_item_id`, using explicit `null` for a new thread and
+the exact request item ID for a reply, and requires the field on private item
+and inbox responses. Schema 7 omits the request field, accepts legacy omission
+or explicit null on responses, and still rejects a present contradictory
+binding.
 
 Closing a session is also explicit and idempotent. Krab permits it only for the
 session creator or a project admin and only after every item is terminal.
