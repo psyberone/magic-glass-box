@@ -161,7 +161,27 @@ def _provider_environment(source_root: Path) -> dict[str, str]:
         "PATH": os.environ.get("PATH", os.defpath),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONPATH": str(source_root),
+        "PYTHONSAFEPATH": "1",
         "PYTHONUNBUFFERED": "1",
+    }
+
+
+def _provider_command(python_bin: Path, action: str) -> list[str]:
+    if action not in {"inspect", "serve"}:
+        raise ValueError("GitHub provider action is invalid")
+    return [
+        str(python_bin),
+        "-P",
+        "-m",
+        "magic_glass_box.github_provider_cli",
+        action,
+    ]
+
+
+def _provider_process_options(source_root: Path) -> dict[str, object]:
+    return {
+        "cwd": source_root,
+        "env": _provider_environment(source_root),
     }
 
 
@@ -542,10 +562,7 @@ def _inspect_credential(
     expected_account: str,
 ) -> dict[str, str]:
     command = [
-        str(python_bin),
-        "-m",
-        "magic_glass_box.github_provider_cli",
-        "inspect",
+        *_provider_command(python_bin, "inspect"),
         "--gh-config-dir",
         str(gh_config_dir),
         "--host",
@@ -557,9 +574,9 @@ def _inspect_credential(
         completed = subprocess.run(  # noqa: S603
             command,
             capture_output=True,
-            env=_provider_environment(source_root),
             timeout=60,
             check=False,
+            **_provider_process_options(source_root),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError("GitHub credential inspection failed") from exc
@@ -611,10 +628,7 @@ def _start_provider(
     candidate_root: Path,
 ) -> subprocess.Popen[bytes]:
     command = [
-        str(python_bin),
-        "-m",
-        "magic_glass_box.github_provider_cli",
-        "serve",
+        *_provider_command(python_bin, "serve"),
         "--gh-config-dir",
         str(gh_config_dir),
         "--spec",
@@ -636,8 +650,8 @@ def _start_provider(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=_provider_environment(source_root),
             start_new_session=True,
+            **_provider_process_options(source_root),
         )
     except OSError as exc:
         raise RuntimeError("GitHub provider could not start") from exc

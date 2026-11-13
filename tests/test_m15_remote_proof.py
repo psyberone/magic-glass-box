@@ -1,24 +1,23 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
+import os
+import signal
+import subprocess
+import sys
 import tarfile
+import time
 import unittest
 from errno import EACCES, EEXIST
 from pathlib import Path
 from unittest import mock
 
-PROOF_PATH = Path(__file__).resolve().parent.parent / "docker" / "m15_remote_proof.py"
+from docker import m15_remote_proof
 
 
 def load_proof_module():
-    spec = importlib.util.spec_from_file_location("m15_remote_proof", PROOF_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("M15 proof image entrypoint could not be loaded")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return m15_remote_proof
 
 
 class M15RemoteProofImageTests(unittest.TestCase):
@@ -156,6 +155,213 @@ class M15RemoteProofImageTests(unittest.TestCase):
                 self.assertRaisesRegex(proof.ProofError, "test count"),
             ):
                 proof.test_count_from_output("", output)
+
+    def test_test_process_output_is_bounded_while_it_is_drained(self) -> None:
+        proof = load_proof_module()
+        environment = {"PATH": os.defpath}
+        command = [
+            sys.executable,
+            "-c",
+            "import sys; print('out'); print('err', file=sys.stderr)",
+        ]
+        original_popen = proof.subprocess.Popen
+        with mock.patch.object(
+            proof.subprocess, "Popen", wraps=original_popen
+        ) as invoked:
+            returncode, stdout, stderr = proof._run_bounded_process(
+                command,
+                cwd=Path.cwd(),
+                environment=environment,
+                timeout=5,
+                output_limit=64,
+            )
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(stdout, b"out\n")
+        self.assertEqual(stderr, b"err\n")
+        self.assertEqual(invoked.call_args.args[0], command)
+        self.assertEqual(invoked.call_args.kwargs["cwd"], Path.cwd())
+        self.assertEqual(invoked.call_args.kwargs["env"], environment)
+        self.assertIs(invoked.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertIs(invoked.call_args.kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(invoked.call_args.kwargs["stderr"], subprocess.PIPE)
+        self.assertTrue(invoked.call_args.kwargs["start_new_session"])
+
+        returncode, stdout, stderr = proof._run_bounded_process(
+            [
+                sys.executable,
+                "-c",
+                "import os; os.write(1, b'x' * 32); os.write(2, b'y' * 32)",
+            ],
+            cwd=Path.cwd(),
+            environment=environment,
+            timeout=5,
+            output_limit=64,
+        )
+        self.assertEqual((returncode, len(stdout), len(stderr)), (0, 32, 32))
+
+        returncode, stdout, stderr = proof._run_bounded_process(
+            [sys.executable, "-c", "import os; os.write(1, b'x')"],
+            cwd=Path.cwd(),
+            environment=environment,
+            timeout=0.5,
+            output_limit=1,
+        )
+        self.assertEqual((returncode, stdout, stderr), (0, b"x", b""))
+
+        with self.assertRaisesRegex(proof.ProofError, "output is oversized"):
+            proof._run_bounded_process(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; os.write(1, b'x' * 40); os.write(2, b'y' * 40)",
+                ],
+                cwd=Path.cwd(),
+                environment=environment,
+                timeout=5,
+                output_limit=64,
+            )
+
+    def test_test_process_rejects_invalid_bounds_and_stops_on_timeout(self) -> None:
+        proof = load_proof_module()
+        environment = {"PATH": os.defpath}
+
+        invalid = (
+            ([], 1, 1),
+            ([sys.executable], 0, 1),
+            ([sys.executable], -1, 1),
+            ([sys.executable], 1, 0),
+            ([sys.executable], 1, -1),
+        )
+        for command, timeout, output_limit in invalid:
+            with (
+                self.subTest(
+                    command=command, timeout=timeout, output_limit=output_limit
+                ),
+                self.assertRaisesRegex(proof.ProofError, "request is invalid"),
+            ):
+                proof._run_bounded_process(
+                    command,
+                    cwd=Path.cwd(),
+                    environment=environment,
+                    timeout=timeout,
+                    output_limit=output_limit,
+                )
+
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            proof._run_bounded_process(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                cwd=Path.cwd(),
+                environment=environment,
+                timeout=0.05,
+                output_limit=64,
+            )
+        self.assertLess(time.monotonic() - started, 2)
+
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            proof._run_bounded_process(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, time; os.close(1); os.close(2); time.sleep(10)",
+                ],
+                cwd=Path.cwd(),
+                environment=environment,
+                timeout=0.05,
+                output_limit=64,
+            )
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_process_stop_escalates_only_when_needed(self) -> None:
+        proof = load_proof_module()
+
+        exited = mock.Mock(pid=100)
+        exited.poll.return_value = 0
+        with mock.patch.object(proof.os, "killpg") as killpg:
+            proof._stop_process(exited)
+        killpg.assert_called_once_with(100, signal.SIGKILL)
+        exited.wait.assert_not_called()
+
+        exited_without_group = mock.Mock(pid=106)
+        exited_without_group.poll.return_value = 0
+        with mock.patch.object(proof.os, "killpg", side_effect=OSError):
+            proof._stop_process(exited_without_group)
+        exited_without_group.wait.assert_not_called()
+
+        cooperative = mock.Mock(pid=101)
+        cooperative.poll.return_value = None
+        with mock.patch.object(proof.os, "killpg") as killpg:
+            proof._stop_process(cooperative)
+        self.assertEqual(
+            killpg.call_args_list,
+            [
+                mock.call(101, signal.SIGTERM),
+                mock.call(101, signal.SIGKILL),
+            ],
+        )
+        cooperative.wait.assert_called_once_with(timeout=proof.PROCESS_STOP_SECONDS)
+        cooperative.terminate.assert_not_called()
+        cooperative.kill.assert_not_called()
+
+        fallback = mock.Mock(pid=102)
+        fallback.poll.return_value = None
+        fallback.terminate.side_effect = OSError
+        with mock.patch.object(proof.os, "killpg", side_effect=OSError):
+            proof._stop_process(fallback)
+        fallback.terminate.assert_called_once_with()
+        fallback.kill.assert_not_called()
+
+        stubborn = mock.Mock(pid=103)
+        stubborn.poll.return_value = None
+        stubborn.wait.side_effect = [
+            subprocess.TimeoutExpired("proof", proof.PROCESS_STOP_SECONDS),
+            0,
+        ]
+        with mock.patch.object(proof.os, "killpg") as killpg:
+            proof._stop_process(stubborn)
+        self.assertEqual(
+            killpg.call_args_list,
+            [
+                mock.call(103, signal.SIGTERM),
+                mock.call(103, signal.SIGKILL),
+            ],
+        )
+        self.assertEqual(
+            stubborn.wait.call_args_list,
+            [
+                mock.call(timeout=proof.PROCESS_STOP_SECONDS),
+                mock.call(timeout=proof.PROCESS_STOP_SECONDS),
+            ],
+        )
+
+        ungrouped = mock.Mock(pid=104)
+        ungrouped.poll.return_value = None
+        ungrouped.wait.side_effect = [
+            subprocess.TimeoutExpired("proof", proof.PROCESS_STOP_SECONDS),
+            0,
+        ]
+        ungrouped.kill.side_effect = OSError
+        with mock.patch.object(proof.os, "killpg", side_effect=OSError):
+            proof._stop_process(ungrouped)
+        ungrouped.terminate.assert_called_once_with()
+        ungrouped.kill.assert_called_once_with()
+
+        never_reaped = mock.Mock(pid=105)
+        never_reaped.poll.return_value = None
+        never_reaped.wait.side_effect = subprocess.TimeoutExpired(
+            "proof", proof.PROCESS_STOP_SECONDS
+        )
+        with mock.patch.object(proof.os, "killpg"):
+            proof._stop_process(never_reaped)
+        self.assertEqual(
+            never_reaped.wait.call_args_list,
+            [
+                mock.call(timeout=proof.PROCESS_STOP_SECONDS),
+                mock.call(timeout=proof.PROCESS_STOP_SECONDS),
+            ],
+        )
 
 
 if __name__ == "__main__":

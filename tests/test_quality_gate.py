@@ -19,6 +19,7 @@ PYPROJECT = ROOT / "pyproject.toml"
 PANOPTICON = ROOT / "panopticon.yml"
 DEVELOPMENT_LOCK = ROOT / "requirements-development.lock"
 RUNTIME_DOCKERFILE = ROOT / "docker" / "runtime-proof.Dockerfile"
+DOCKERIGNORE = ROOT / ".dockerignore"
 
 
 class MutationScoreGateTests(unittest.TestCase):
@@ -195,6 +196,14 @@ class MutationScoreGateTests(unittest.TestCase):
             with self.subTest(package=package):
                 self.assertRegex(dockerfile, rf"(?m)^\s*{package}\s+\\$")
         self.assertIn("/usr/local/bin/apply_patch", dockerfile)
+
+    def test_runtime_proof_image_packages_the_declared_schemas(self) -> None:
+        dockerfile = RUNTIME_DOCKERFILE.read_text(encoding="utf-8")
+        dockerignore = DOCKERIGNORE.read_text(encoding="utf-8")
+
+        self.assertIn("COPY schemas ./schemas", dockerfile)
+        self.assertIn("!schemas/", dockerignore.splitlines())
+        self.assertIn("!schemas/*.json", dockerignore.splitlines())
 
 
 if __name__ == "__main__":

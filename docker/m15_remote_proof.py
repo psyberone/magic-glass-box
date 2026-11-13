@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -14,11 +15,13 @@ import sys
 import tarfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 MAX_EVIDENCE_BYTES = 1024 * 1024
 MAX_PROC_NET_BYTES = 64 * 1024
 MAX_TEST_OUTPUT_BYTES = 4 * 1024 * 1024
+PROCESS_STOP_SECONDS = 5
 WORKSPACE = Path("/workspace")
 ARTIFACT_ENV = "MGB_ARTIFACT_PATH"
 INERT_NETWORK_INTERFACES = frozenset(
@@ -157,6 +160,90 @@ def test_count_from_output(stdout: str, stderr: str) -> int:
     return count
 
 
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except OSError:
+        with suppress(OSError):
+            process.terminate()
+    try:
+        process.wait(timeout=PROCESS_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            with suppress(OSError):
+                process.kill()
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=PROCESS_STOP_SECONDS)
+    else:
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+def _run_bounded_process(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    environment: Mapping[str, str],
+    timeout: float,
+    output_limit: int,
+) -> tuple[int, bytes, bytes]:
+    if not command or timeout <= 0 or output_limit < 1:
+        raise ProofError("focused test process request is invalid")
+    process = subprocess.Popen(  # noqa: S603 - fixed test command from this image.
+        list(command),
+        cwd=cwd,
+        env=dict(environment),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert process.stdout is not None
+    assert process.stderr is not None
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    total = 0
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                events = selector.select(remaining)
+                if not events:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                for key, _ in events:
+                    read_size = min(64 * 1024, output_limit - total + 1)
+                    chunk = os.read(key.fd, read_size)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    total += len(chunk)
+                    if total > output_limit:
+                        raise ProofError("focused test output is oversized")
+                    buffers[key.data].extend(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            returncode = process.wait(timeout=remaining)
+        except BaseException:
+            _stop_process(process)
+            raise
+        finally:
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+    return returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"])
+
+
 def _read_text_bounded(source: Path, maximum: int) -> str:
     try:
         with source.open("rb") as stream:
@@ -254,22 +341,23 @@ def _run_proof() -> int:
         "PYTHONPATH": str(WORKSPACE / "src"),
         "TMPDIR": "/tmp",  # noqa: S108 - the runner supplies bounded tmpfs.
     }
-    completed = subprocess.run(  # noqa: S603 - command and modules are fixed above.
+    returncode, stdout_raw, stderr_raw = _run_bounded_process(
         test_command(WORKSPACE),
         cwd=WORKSPACE,
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-        encoding="utf-8",
-        errors="strict",
+        environment=environment,
         timeout=600,
+        output_limit=MAX_TEST_OUTPUT_BYTES,
     )
-    sys.stdout.write(completed.stdout)
-    sys.stderr.write(completed.stderr)
-    if completed.returncode != 0:
+    try:
+        stdout = stdout_raw.decode("utf-8", "strict")
+        stderr = stderr_raw.decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise ProofError("focused test output is invalid") from exc
+    sys.stdout.write(stdout)
+    sys.stderr.write(stderr)
+    if returncode != 0:
         raise ProofError("focused M15 test suite failed")
-    test_count = test_count_from_output(completed.stdout, completed.stderr)
+    test_count = test_count_from_output(stdout, stderr)
     artifact_value = os.environ.get(ARTIFACT_ENV)
     if artifact_value != "/mgb-artifacts.tar.gz":
         raise ProofError("artifact upload authority is invalid")

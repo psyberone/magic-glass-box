@@ -3169,6 +3169,30 @@ timed out. The 33 reviewed survivors change diagnostic wording or
 platform-equivalent path, flag, and default-argument spellings rather than the
 enforced deadline or byte boundary. No live provider call was made.
 
+The fourth R20 pre-live remediation wave closes the remaining three confirmed
+runtime-boundary findings from the same review. The destructive GitHub proof
+now starts both credential inspection and provider service through an absolute
+Python executable with isolated-path mode, a trusted controller source working
+directory, and a minimal safe-path environment; neither project proof can
+import provider code from its untrusted source checkout. The M15 proof drains
+stdout and stderr concurrently under one 4 MiB ceiling, enforces its deadline,
+and terminates the complete subprocess group before propagating timeout or
+oversize failure. The runtime proof image now packages the declared JSON
+schemas, with the Docker context explicitly admitting only those schema files.
+
+The exact checkpoint passes Ruff plus all 1,755 tests at 87% aggregate
+branch-aware coverage. A fresh-association, two-worker focused mutation
+campaign over the new provider-launch and bounded-process boundaries killed
+157/178 mutants (88.20%) with no timeouts or suspicious exits. The 21 reviewed
+survivors change diagnostic payloads or behaviorally equivalent selector and
+chunking details rather than weakening isolated imports, deadlines, process
+termination, or the combined byte ceiling. The real M15 proof image passed 91
+focused tests as a non-root, networkless container with a read-only root and
+workspace, and emitted one bounded evidence archive. A separate read-only,
+networkless runtime-image inspection found all 80 packaged schema documents,
+including `handoff-v1.schema.json`. No live provider call was made, and the
+frozen R20 proof directory was not changed.
+
 R9's acceptance tests include non-owner, succeeded-predecessor, stale and
 foreign predecessor, successor-before-ruling, second-continue, exhausted retry
 ceiling, expired execution, inactive execution, open-ruling admission, typed

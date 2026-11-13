@@ -4,6 +4,8 @@
 !src/
 !src/magic_glass_box/
 !src/magic_glass_box/**
+!schemas/
+!schemas/*.json
 !docker/
 !docker/m15-remote-proof.Dockerfile
 !docker/m15_remote_proof.py

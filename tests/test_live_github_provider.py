@@ -11,6 +11,7 @@ import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from magic_glass_box.domain import canonical_json
 from magic_glass_box.service_sidecar import ServiceSidecarAmbiguousError
@@ -20,11 +21,15 @@ from scripts.check_live_github_provider import (
     ProofEvidence,
     _assert_proof,
     _build_candidate,
+    _inspect_credential,
     _operation_request,
+    _provider_command,
     _provider_environment,
+    _provider_process_options,
     _require_success,
     _send_without_response,
     _service_sidecar_spec,
+    _start_provider,
     _verify_source_repository,
     parse_args,
 )
@@ -266,14 +271,146 @@ class LiveGitHubProviderProofTests(unittest.TestCase):
         self.assertNotIn(str(self.config_dir), serialized)
         self.assertNotIn("token", serialized.casefold())
 
-        environment = _provider_environment(Path("/project/src"))
+        source_root = Path("/project/src")
+        with mock.patch.dict(os.environ, {"PATH": "/trusted/path"}, clear=True):
+            environment = _provider_environment(source_root)
         self.assertEqual(
-            set(environment),
-            {"PATH", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "PYTHONUNBUFFERED"},
+            environment,
+            {
+                "PATH": "/trusted/path",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(source_root),
+                "PYTHONSAFEPATH": "1",
+                "PYTHONUNBUFFERED": "1",
+            },
         )
-        self.assertEqual(environment["PYTHONDONTWRITEBYTECODE"], "1")
-        self.assertNotIn("GH_TOKEN", environment)
-        self.assertNotIn("GITHUB_TOKEN", environment)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                _provider_environment(source_root)["PATH"],
+                os.defpath,
+            )
+        self.assertEqual(
+            _provider_command(Path("/trusted/python"), "inspect"),
+            [
+                "/trusted/python",
+                "-P",
+                "-m",
+                "magic_glass_box.github_provider_cli",
+                "inspect",
+            ],
+        )
+        self.assertEqual(
+            _provider_command(Path("/trusted/python"), "serve")[-1],
+            "serve",
+        )
+        with self.assertRaisesRegex(ValueError, "action"):
+            _provider_command(Path("/trusted/python"), "delete")
+        self.assertEqual(
+            _provider_process_options(source_root),
+            {"cwd": source_root, "env": _provider_environment(source_root)},
+        )
+
+    def test_provider_subprocesses_use_only_the_trusted_import_root(self) -> None:
+        source_root = self.root / "trusted-src"
+        source_root.mkdir()
+        credential_document = json.dumps(
+            {
+                "credential": {
+                    "account": "mgb-operator",
+                    "credential_scope_sha256": SCOPE,
+                    "host": "github.com",
+                }
+            }
+        ).encode("utf-8")
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=credential_document, stderr=b""
+        )
+
+        with mock.patch(
+            "scripts.check_live_github_provider.subprocess.run",
+            return_value=completed,
+        ) as invoked:
+            identity = _inspect_credential(
+                python_bin=Path("/trusted/python"),
+                source_root=source_root,
+                gh_config_dir=self.config_dir,
+                gh_bin=Path("/trusted/gh"),
+                host="github.com",
+                expected_account="mgb-operator",
+            )
+
+        self.assertEqual(identity["credential_scope_sha256"], SCOPE)
+        inspect_command = invoked.call_args.args[0]
+        self.assertEqual(
+            inspect_command,
+            [
+                "/trusted/python",
+                "-P",
+                "-m",
+                "magic_glass_box.github_provider_cli",
+                "inspect",
+                "--gh-config-dir",
+                str(self.config_dir),
+                "--host",
+                "github.com",
+                "--gh-bin",
+                "/trusted/gh",
+            ],
+        )
+        self.assertEqual(invoked.call_args.kwargs["cwd"], source_root)
+        self.assertEqual(
+            invoked.call_args.kwargs["env"], _provider_environment(source_root)
+        )
+
+        socket_path = self.root / "provider.sock"
+        socket_path.touch()
+        process = mock.Mock()
+        process.poll.return_value = None
+        with mock.patch(
+            "scripts.check_live_github_provider.subprocess.Popen",
+            return_value=process,
+        ) as started:
+            observed = _start_provider(
+                python_bin=Path("/trusted/python"),
+                source_root=source_root,
+                gh_config_dir=self.config_dir,
+                gh_bin=Path("/trusted/gh"),
+                git_bin=Path("/trusted/git"),
+                spec_path=self.root / "provider.json",
+                socket_path=socket_path,
+                candidate_root=self.root / "candidates",
+            )
+
+        self.assertIs(observed, process)
+        start_command = started.call_args.args[0]
+        self.assertEqual(
+            start_command,
+            [
+                "/trusted/python",
+                "-P",
+                "-m",
+                "magic_glass_box.github_provider_cli",
+                "serve",
+                "--gh-config-dir",
+                str(self.config_dir),
+                "--spec",
+                str(self.root / "provider.json"),
+                "--socket-path",
+                str(socket_path),
+                "--candidate-root",
+                str(self.root / "candidates"),
+                "--max-invocations",
+                str(32),
+                "--gh-bin",
+                "/trusted/gh",
+                "--git-bin",
+                "/trusted/git",
+            ],
+        )
+        self.assertEqual(started.call_args.kwargs["cwd"], source_root)
+        self.assertEqual(
+            started.call_args.kwargs["env"], _provider_environment(source_root)
+        )
 
     def test_send_without_response_dispatches_one_complete_frame(self) -> None:
         socket_path = self.root / "lost.sock"

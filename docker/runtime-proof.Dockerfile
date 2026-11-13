@@ -30,6 +30,7 @@ RUN codex_native="$(find \
 WORKDIR /opt/magic-glass-box-source
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY schemas ./schemas
 RUN python3 -m venv /opt/magic-glass-box \
     && /opt/magic-glass-box/bin/pip install --no-cache-dir --no-deps . \
     && ln -s /opt/magic-glass-box/bin/magic-glass-box-worker \
