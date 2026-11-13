@@ -61,10 +61,16 @@ retryable. Follow-up operations are derived from the successful submission
 receipt and retain its service operation ID, controller, project, resource,
 candidate, recipe, image, and execution identity.
 
-Recipe timeouts are enforced whenever the runner is observed by submit,
-reconcile, inspect, cancel, or collect. The MGB supervisor or operator must
-therefore keep inspecting an active job; v1 does not claim an independent
-remote watchdog that survives a complete control-plane outage.
+Before Docker starts a job, the forced helper launches a detached, fixed MGB
+watchdog for that durable execution identity. The watchdog owns a per-job file
+lock, reads the deadline and recipe only from private runner state, and stops an
+active container when the deadline arrives. It has no caller-selected command,
+container, host, or credential input. Replayed submissions may launch another
+helper, but only one watchdog owns the job lock. Ordinary submit, reconcile,
+inspect, cancel, and collect calls retain the same timeout check as a fallback.
+The watchdog survives the one-request SSH helper and does not require client or
+control-plane polling. It is a remote-host process, not a claim to survive an
+operator killing the runner account or the remote host itself.
 
 ## Remote runner confinement
 

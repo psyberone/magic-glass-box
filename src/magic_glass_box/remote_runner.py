@@ -12,9 +12,11 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -60,6 +62,7 @@ MAX_ARCHIVE_EXTENSION_BYTES = 64 * 1024
 MAX_ARCHIVE_EXTENSION_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_DOCKER_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_CONCURRENT_REMOTE_JOBS = 4
+MAX_WATCHDOG_SLEEP_SECONDS = 30.0
 TIMEOUT_EXIT_CODE = 124
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_MEMORY_BYTES = 64 * 1024 * 1024 * 1024
@@ -450,6 +453,7 @@ class RemoteRecipe:
 
 @dataclass(frozen=True)
 class RemoteRunnerConfig:
+    config_path: Path
     state_directory: Path
     docker_binary: Path
     git_binary: Path
@@ -519,6 +523,7 @@ def load_remote_config(path: Path) -> RemoteRunnerConfig:
         for name, value in raw_recipes.items()
     }
     return RemoteRunnerConfig(
+        config_path=path,
         state_directory=_private_directory(
             item["state_directory"], field="remote runner state", create=True
         ),
@@ -573,13 +578,52 @@ class DockerBackend(Protocol):
         self, container_name: str, *, timeout_seconds: int
     ) -> tuple[bytes, bytes]: ...
 
-    def artifacts(
-        self,
-        container_name: str,
-        *,
-        timeout_seconds: int,
-        output_limit: int,
-    ) -> bytes: ...
+
+class DeadlineWatchdog(Protocol):
+    def arm(self, execution_id: str) -> None: ...
+
+
+class DetachedDeadlineWatchdog:
+    """Launch one fixed, detached deadline helper for a durable remote job."""
+
+    def __init__(self, config_path: Path, state_directory: Path) -> None:
+        self.config_path = config_path
+        self.state_directory = state_directory
+
+    def arm(self, execution_id: str) -> None:
+        if EXECUTION_ID_RE.fullmatch(execution_id) is None:
+            raise RemoteRunnerError("remote execution ID is invalid")
+        command = [
+            sys.executable,
+            "-m",
+            "magic_glass_box.remote_runner",
+            "watchdog",
+            "--config",
+            str(self.config_path),
+            "--execution-id",
+            execution_id,
+        ]
+        environment = {
+            "HOME": str(self.state_directory),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "PATH": os.defpath,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+        try:
+            subprocess.Popen(  # noqa: S603 - interpreter and module are fixed.
+                command,
+                cwd=self.state_directory,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise RemoteRunnerError("remote deadline watchdog cannot start") from exc
 
 
 class CandidateMaterializer(Protocol):
@@ -660,6 +704,12 @@ class DockerCLI:
         cpu_millis = values["cpu_millis"]
         if not isinstance(cpu_millis, int):
             raise RemoteRunnerError("Docker CPU limit is invalid")
+        artifact_upload = values["artifact_upload"]
+        if not isinstance(artifact_upload, Path) or not artifact_upload.is_absolute():
+            raise RemoteRunnerError("Docker artifact upload path is invalid")
+        max_artifact_bytes = values["max_artifact_bytes"]
+        if not isinstance(max_artifact_bytes, int) or max_artifact_bytes < 1:
+            raise RemoteRunnerError("Docker artifact limit is invalid")
         self._run(
             [
                 "create",
@@ -686,11 +736,12 @@ class DockerCLI:
                 "/workspace",
                 "--mount",
                 f"type=bind,src={values['workspace']},dst=/workspace,readonly",
-                "--tmpfs",
-                "/mgb-artifacts:rw,noexec,nosuid,nodev,"
-                f"size={values['max_artifact_bytes']}",
+                "--mount",
+                f"type=bind,src={artifact_upload},dst=/mgb-artifacts.tar.gz",
+                "--ulimit",
+                f"fsize={max_artifact_bytes}:{max_artifact_bytes}",
                 "--env",
-                "MGB_ARTIFACT_PATH=/mgb-artifacts/result.tar.gz",
+                "MGB_ARTIFACT_PATH=/mgb-artifacts.tar.gz",
                 "--log-driver",
                 "local",
                 "--log-opt",
@@ -771,50 +822,6 @@ class DockerCLI:
         if len(stdout) + len(stderr) > MAX_DOCKER_OUTPUT_BYTES:
             raise RemoteRunnerError("Docker logs exceed their limit")
         return stdout, stderr
-
-    def artifacts(
-        self,
-        container_name: str,
-        *,
-        timeout_seconds: int,
-        output_limit: int,
-    ) -> bytes:
-        stdout, _, _ = self._run(
-            ["cp", f"{container_name}:/mgb-artifacts/result.tar.gz", "-"],
-            timeout=min(timeout_seconds, 120),
-            output_limit=output_limit + 64 * 1024,
-        )
-        try:
-            with tarfile.open(fileobj=io.BytesIO(stdout), mode="r|") as archive:
-                members = []
-                payload = b""
-                for member in archive:
-                    members.append(member.name)
-                    if (
-                        len(members) != 1
-                        or not member.isfile()
-                        or PurePosixPath(member.name).name != "result.tar.gz"
-                        or member.size > output_limit
-                    ):
-                        raise RemoteRunnerError(
-                            "Docker artifact copy is invalid or oversized"
-                        )
-                    extracted = archive.extractfile(member)
-                    if extracted is None:
-                        raise RemoteRunnerError("Docker artifact copy is invalid")
-                    with extracted:
-                        payload = extracted.read(output_limit + 1)
-                    if len(payload) != member.size or len(payload) > output_limit:
-                        raise RemoteRunnerError(
-                            "Docker artifact copy is invalid or oversized"
-                        )
-                if len(members) != 1:
-                    raise RemoteRunnerError("Docker artifact copy is invalid")
-                return payload
-        except RemoteRunnerError:
-            raise
-        except (OSError, tarfile.TarError) as exc:
-            raise RemoteRunnerError("Docker artifact copy is invalid") from exc
 
 
 class CandidateArchiveMaterializer:
@@ -1016,6 +1023,7 @@ class RemoteRunner:
         docker: DockerBackend | None = None,
         materializer: CandidateMaterializer | None = None,
         artifact_materializer: ArtifactMaterializer | None = None,
+        watchdog: DeadlineWatchdog | None = None,
         clock: Any | None = None,
     ) -> None:
         if not isinstance(config, RemoteRunnerConfig):
@@ -1030,6 +1038,9 @@ class RemoteRunner:
         self.materializer = materializer or CandidateArchiveMaterializer()
         self.artifact_materializer = (
             artifact_materializer or ArtifactArchiveMaterializer()
+        )
+        self.watchdog = watchdog or DetachedDeadlineWatchdog(
+            config.config_path, config.state_directory
         )
         self.clock = clock or (
             lambda: datetime.now(UTC).isoformat(timespec="microseconds")
@@ -1076,6 +1087,22 @@ class RemoteRunner:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise RemoteRunnerError("remote artifact directory is unsafe")
         return path
+
+    def _artifact_upload(self, execution_id: str) -> Path:
+        return self._job_directory(execution_id) / "artifact-upload.tar.gz"
+
+    @staticmethod
+    def _initialize_artifact_upload(path: Path) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+            try:
+                os.fchmod(descriptor, 0o666)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            raise RemoteRunnerError("remote artifact upload cannot be created") from exc
 
     @staticmethod
     def _atomic_json(path: Path, value: object) -> None:
@@ -1179,6 +1206,7 @@ class RemoteRunner:
         user = self.docker.image_user(recipe.image_id)
         self._set_runtime_phase(execution_id, "create_dispatched")
         self.docker.create(
+            artifact_upload=self._artifact_upload(execution_id),
             command=recipe.command,
             container_name=self._container_name(execution_id),
             cpu_millis=recipe.cpu_millis,
@@ -1293,6 +1321,7 @@ class RemoteRunner:
                 terminal = self._terminal_status(execution_id)
                 if terminal is not None:
                     return terminal
+                self.watchdog.arm(execution_id)
                 state = self.docker.inspect(self._container_name(execution_id))
                 if state is None:
                     runtime = self._runtime(execution_id)
@@ -1351,6 +1380,9 @@ class RemoteRunner:
                     shutil.rmtree(initializing)
                 initializing.mkdir(mode=0o700)
                 (initializing / "artifacts").mkdir(mode=0o700)
+                self._initialize_artifact_upload(
+                    initializing / "artifact-upload.tar.gz"
+                )
                 self._atomic_json(initializing / "job.json", job.to_dict())
                 self._atomic_json(
                     initializing / "source.json",
@@ -1369,6 +1401,7 @@ class RemoteRunner:
                     },
                 )
                 os.replace(initializing, directory)
+                self.watchdog.arm(execution_id)
                 artifacts = directory / "artifacts"
                 self._result_store(recipe).stage(
                     self._attempt_id(execution_id), artifacts, job.candidate_revision
@@ -1409,6 +1442,60 @@ class RemoteRunner:
                 return None
             self._assert_job(job, execution_id)
             return self.inspect(job, execution_id, locked=True)
+
+    def run_watchdog(
+        self,
+        execution_id: str,
+        *,
+        sleeper: Any = time.sleep,
+    ) -> ExecutionStatusResult | None:
+        """Wait independently for one durable job deadline and enforce it."""
+
+        directory = self._job_directory(execution_id)
+        if not directory.exists():
+            return None
+        try:
+            descriptor = os.open(
+                directory / "watchdog.lock", os.O_RDWR | os.O_CREAT, 0o600
+            )
+        except OSError as exc:
+            raise RemoteRunnerError("remote deadline watchdog cannot lock") from exc
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            while True:
+                with self._lock():
+                    if not directory.exists():
+                        return None
+                    job = self._load_job(execution_id)
+                    if job is None:
+                        return None
+                    terminal = self._terminal_status(execution_id)
+                    if terminal is not None:
+                        return terminal
+                    runtime = self._runtime(execution_id)
+                    try:
+                        timeout_at = parse_rfc3339_timestamp(
+                            runtime["timeout_at"], field="remote execution timeout"
+                        )
+                        observed_at = parse_rfc3339_timestamp(
+                            self.clock(), field="remote watchdog timestamp"
+                        )
+                    except ValidationError as exc:
+                        raise RemoteRunnerError(
+                            "remote job runtime is invalid"
+                        ) from exc
+                    remaining = (timeout_at - observed_at).total_seconds()
+                    if remaining <= 0:
+                        return self.inspect(job, execution_id, locked=True)
+                sleeper(min(remaining, MAX_WATCHDOG_SLEEP_SECONDS))
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
     def inspect(
         self, job: ExecutionJobSpec, execution_id: str, *, locked: bool = False
@@ -1613,12 +1700,22 @@ class RemoteRunner:
         return result
 
     def _read_artifact_upload(self, execution_id: str, recipe: RemoteRecipe) -> bytes:
+        path = self._artifact_upload(execution_id)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            return self.docker.artifacts(
-                self._container_name(execution_id),
-                timeout_seconds=recipe.timeout_seconds,
-                output_limit=recipe.max_artifact_bytes,
-            )
+            descriptor = os.open(path, flags)
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode):
+                    raise RemoteRunnerError("remote artifact upload is invalid")
+                archive = read_bounded_descriptor(
+                    descriptor, maximum=recipe.max_artifact_bytes
+                )
+            finally:
+                os.close(descriptor)
+            if len(archive) > recipe.max_artifact_bytes:
+                raise RemoteRunnerError("remote artifact upload is oversized")
+            return archive
         except (OSError, RemoteRunnerError) as exc:
             raise RemoteRunnerError("remote artifact upload cannot be read") from exc
 
@@ -1809,6 +1906,9 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--config", type=Path, default=default_config_path())
     invoke = commands.add_parser("invoke", help="Handle one bounded provider request")
     invoke.add_argument("--config", type=Path, default=default_config_path())
+    watchdog = commands.add_parser("watchdog", help="Enforce one durable job deadline")
+    watchdog.add_argument("--config", type=Path, default=default_config_path())
+    watchdog.add_argument("--execution-id", required=True)
     return parser
 
 
@@ -1818,7 +1918,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = load_remote_config(args.config)
         if args.command == "inspect":
             result: object = {"runner": config.identity(), "status": "configured"}
-        else:
+        elif args.command == "invoke":
             raw = sys.stdin.buffer.read(MAX_REMOTE_REQUEST_BYTES + 1)
             if not raw or len(raw) > MAX_REMOTE_REQUEST_BYTES:
                 raise RemoteRunnerError(
@@ -1828,6 +1928,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 RemoteRunner(config),
                 _strict_json(raw, subject="remote execution request"),
             )
+        else:
+            status = RemoteRunner(config).run_watchdog(args.execution_id)
+            result = {
+                "execution_id": args.execution_id,
+                "outcome": "not_owner" if status is None else "enforced",
+                "result": None if status is None else status.to_dict(),
+                "schema_version": 1,
+            }
     except RemoteRunnerError as exc:
         print(f"magic-glass-box-remote-runner: {exc}", file=sys.stderr)
         return 2

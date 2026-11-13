@@ -1954,11 +1954,15 @@ workspace-result capture produces the normalized evidence bundle. Output
 content remains out of SQLite and receipts; only its bounded byte count and
 framed digest are retained.
 
-Recipe timeouts are enforced when the runner is observed, so the v1 operator or
-supervisor must keep inspecting an active job; an outage-independent remote
-watchdog is deliberately not claimed. Once observed, a timeout is terminal and
-cannot be reported as success: a zero result from the forced stop is normalized
-to exit `124`, while a nonzero container exit remains intact.
+The original M15 proof enforced recipe timeouts when the runner was observed.
+M18 hardening closes that accepted gap: before Docker starts a job, the helper
+launches one fixed detached watchdog keyed only by the durable execution ID.
+A per-job lock makes replayed launch attempts harmless, and deadline enforcement
+continues after the one-request SSH helper and control-plane polling stop. A
+timeout is terminal and cannot be reported as success: a zero result from the
+forced stop is normalized to exit `124`, while a nonzero container exit remains
+intact. This is remote-process independence, not a claim to survive an operator
+killing the remote account or host.
 
 The final implementation gate passed 1,388 tests at 87% repository-wide
 branch-aware coverage. The five M15 production modules have 86% aggregate
@@ -3148,6 +3152,22 @@ path-resolution variants. The exact reviewed-and-remediated tree passes Ruff
 plus all 1,720 tests at 87% aggregate statement-plus-branch coverage. No live
 provider call was made; M18 still requires its fresh paid two-project proof and
 the resulting final dispositions.
+
+The third R20 pre-live remediation wave closes two remote-execution findings
+without widening worker authority. A fixed detached watchdog enforces each
+durable recipe deadline after the one-request SSH helper and controller polling
+are gone, while a per-job nonblocking lock makes replayed watchdog launches
+harmless. Worker artifacts now stream into one pre-created, host-persistent
+upload file whose Docker `fsize` limit equals the recipe byte ceiling;
+collection performs the hostile-file boundary read and existing archive
+validation before the container can be forgotten. The exact checkpoint passes
+Ruff plus all 1,750 tests at 87% aggregate branch-aware
+coverage, with the changed remote-runner module at 85%. A fresh-association,
+two-worker focused mutation campaign over the watchdog, Docker command, and
+upload boundary killed 283/319 mutants (88.71%); three additional loop mutants
+timed out. The 33 reviewed survivors change diagnostic wording or
+platform-equivalent path, flag, and default-argument spellings rather than the
+enforced deadline or byte boundary. No live provider call was made.
 
 R9's acceptance tests include non-owner, succeeded-predecessor, stale and
 foreign predecessor, successor-before-ruling, second-continue, exhausted retry

@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -20,6 +22,7 @@ from magic_glass_box.remote_runner import (
     MAX_DOCKER_OUTPUT_BYTES,
     ArtifactArchiveMaterializer,
     CandidateArchiveMaterializer,
+    DetachedDeadlineWatchdog,
     DockerCLI,
     DockerState,
     RemoteRunner,
@@ -87,13 +90,29 @@ class FakeDocker:
         self.state: DockerState | None = None
         self.stdout = b"all tests passed\n"
         self.stderr = b""
-        self.artifact_bundle = artifact_archive([])
+        self.artifact_path: Path | None = None
+        self._artifact_bundle = b""
+
+    @property
+    def artifact_bundle(self) -> bytes:
+        return self._artifact_bundle
+
+    @artifact_bundle.setter
+    def artifact_bundle(self, value: bytes) -> None:
+        self._artifact_bundle = value
+        if self.artifact_path is not None:
+            self.artifact_path.write_bytes(value)
 
     def image_user(self, image_id: str) -> str:
         return "65532:65532"
 
     def create(self, **values: object) -> None:
         self.created.append(dict(values))
+        artifact_path = values.get("artifact_upload")
+        if artifact_path is not None:
+            assert isinstance(artifact_path, Path)
+            self.artifact_path = artifact_path
+            artifact_path.write_bytes(self._artifact_bundle)
         self.state = DockerState(
             status="created", started_at=None, finished_at=None, exit_code=None
         )
@@ -124,16 +143,19 @@ class FakeDocker:
     def logs(self, container_name: str, *, timeout_seconds: int) -> tuple[bytes, bytes]:
         return self.stdout, self.stderr
 
-    def artifacts(
-        self,
-        container_name: str,
-        *,
-        timeout_seconds: int,
-        output_limit: int,
-    ) -> bytes:
-        if len(self.artifact_bundle) > output_limit:
-            raise RemoteRunnerError("artifact archive exceeds its limit")
-        return self.artifact_bundle
+
+class FakeWatchdog:
+    def __init__(self) -> None:
+        self.armed: list[str] = []
+
+    def arm(self, execution_id: str) -> None:
+        self.armed.append(execution_id)
+
+
+class FailingWatchdog(FakeWatchdog):
+    def arm(self, execution_id: str) -> None:
+        super().arm(execution_id)
+        raise RemoteRunnerError("simulated watchdog launch failure")
 
 
 class FailsOnceStartDocker(FakeDocker):
@@ -249,10 +271,12 @@ class RemoteRunnerTests(unittest.TestCase):
         self.config = load_remote_config(self.config_path)
         self.materializer = FakeMaterializer()
         self.docker = FakeDocker()
+        self.watchdog = FakeWatchdog()
         self.runner = RemoteRunner(
             self.config,
             docker=self.docker,
             materializer=self.materializer,
+            watchdog=self.watchdog,
             clock=lambda: "2026-10-28T12:00:00.000000+00:00",
         )
         self.candidate_archive = b"candidate archive"
@@ -308,6 +332,7 @@ class RemoteRunnerTests(unittest.TestCase):
         self.assertEqual(recipe.image_id, IMAGE_ID)
         self.assertEqual(recipe.command, ("make", "quality"))
         self.assertEqual(self.config.state_directory, self.state)
+        self.assertEqual(self.config.config_path, self.config_path)
         self.assertEqual(self.config.docker_binary, self.docker_binary)
         self.assertEqual(self.config.git_binary, self.git_binary)
         self.assertEqual(self.config.repositories, frozenset({"acme/widgets"}))
@@ -409,6 +434,7 @@ class RemoteRunnerTests(unittest.TestCase):
         self.assertEqual(
             created,
             {
+                "artifact_upload": directory / "artifact-upload.tar.gz",
                 "command": ("make", "quality"),
                 "container_name": "mgb-" + execution_id.removeprefix("rex_"),
                 "cpu_millis": 2000,
@@ -423,7 +449,15 @@ class RemoteRunnerTests(unittest.TestCase):
                 "workspace": directory / "workspace",
             },
         )
-        self.assertFalse((directory / "artifact-upload.tar.gz").exists())
+        upload = directory / "artifact-upload.tar.gz"
+        self.assertTrue(upload.is_file())
+        self.assertEqual(upload.stat().st_mode & 0o777, 0o666)
+        self.assertEqual(upload.read_bytes(), b"")
+        upload.write_bytes(b"owned baseline")
+        with self.assertRaisesRegex(RemoteRunnerError, "cannot be created"):
+            self.runner._initialize_artifact_upload(upload)
+        self.assertEqual(upload.read_bytes(), b"owned baseline")
+        self.assertEqual(self.watchdog.armed, [execution_id])
         self.assertEqual(len(self.docker.started), 1)
 
     def test_runner_rejects_ungranted_jobs_and_invalid_submission_inputs(self) -> None:
@@ -442,6 +476,25 @@ class RemoteRunnerTests(unittest.TestCase):
             self.runner.submit(object(), self.candidate_archive)  # type: ignore[arg-type]
         with self.assertRaisesRegex(RemoteRunnerError, "empty or oversized"):
             self.runner.submit(self.job(), b"")
+
+    def test_submission_fails_closed_before_docker_when_watchdog_cannot_start(
+        self,
+    ) -> None:
+        watchdog = FailingWatchdog()
+        runner = RemoteRunner(
+            self.config,
+            docker=self.docker,
+            materializer=self.materializer,
+            watchdog=watchdog,
+            clock=lambda: "2026-10-28T12:00:00.000000+00:00",
+        )
+
+        with self.assertRaisesRegex(RemoteRunnerError, "submission"):
+            runner.submit(self.job(), self.candidate_archive)
+
+        self.assertEqual(watchdog.armed, [runner._execution_id(self.job())])
+        self.assertEqual(self.docker.created, [])
+        self.assertEqual(self.docker.started, [])
 
     def test_absent_and_nonterminal_jobs_have_explicit_outcomes(self) -> None:
         execution_id = self.runner._execution_id(self.job())
@@ -516,6 +569,7 @@ class RemoteRunnerTests(unittest.TestCase):
             self.config,
             docker=self.docker,
             materializer=materializer,
+            watchdog=FakeWatchdog(),
             clock=lambda: "2026-10-28T12:00:00.000000+00:00",
         )
 
@@ -557,6 +611,7 @@ class RemoteRunnerTests(unittest.TestCase):
             self.config,
             docker=docker,
             materializer=self.materializer,
+            watchdog=FakeWatchdog(),
             clock=lambda: "2026-10-28T12:00:00.000000+00:00",
         )
 
@@ -580,6 +635,7 @@ class RemoteRunnerTests(unittest.TestCase):
                     self.config,
                     docker=docker,
                     materializer=FakeMaterializer(),
+                    watchdog=FakeWatchdog(),
                     clock=lambda: "2026-10-28T12:00:00.000000+00:00",
                 )
                 selected = self.job(
@@ -649,6 +705,7 @@ class RemoteRunnerTests(unittest.TestCase):
             self.config,
             docker=docker,
             materializer=self.materializer,
+            watchdog=FakeWatchdog(),
             clock=lambda: "2026-10-28T12:00:00.000000+00:00",
         )
         submitted = runner.submit(self.job(), self.candidate_archive)
@@ -670,6 +727,7 @@ class RemoteRunnerTests(unittest.TestCase):
             self.config,
             docker=self.docker,
             materializer=self.materializer,
+            watchdog=FakeWatchdog(),
             clock=lambda: now[0],
         )
         submitted = runner.submit(self.job(), self.candidate_archive)
@@ -688,6 +746,7 @@ class RemoteRunnerTests(unittest.TestCase):
             self.config,
             docker=docker,
             materializer=self.materializer,
+            watchdog=FakeWatchdog(),
             clock=lambda: now[0],
         )
         submitted = runner.submit(self.job(), self.candidate_archive)
@@ -697,6 +756,122 @@ class RemoteRunnerTests(unittest.TestCase):
 
         self.assertEqual(observed.state, "failed")
         self.assertEqual(observed.exit_code, 124)
+
+    def test_watchdog_enforces_deadline_without_client_polling(self) -> None:
+        now = ["2026-10-28T12:00:00.000000+00:00"]
+        watchdog = FakeWatchdog()
+        runner = RemoteRunner(
+            self.config,
+            docker=self.docker,
+            materializer=self.materializer,
+            watchdog=watchdog,
+            clock=lambda: now[0],
+        )
+        submitted = runner.submit(self.job(), self.candidate_archive)
+        now[0] = "2026-10-28T12:31:00.000000+00:00"
+
+        expired = runner.run_watchdog(submitted.execution_id, sleeper=lambda _: None)
+
+        self.assertEqual(watchdog.armed, [submitted.execution_id])
+        self.assertEqual(expired.state, "failed")
+        self.assertEqual(len(self.docker.cancelled), 1)
+
+    def test_watchdog_waits_in_bounded_intervals_until_the_deadline(self) -> None:
+        now = ["2026-10-28T12:00:00.000000+00:00"]
+        runner = RemoteRunner(
+            self.config,
+            docker=self.docker,
+            materializer=self.materializer,
+            watchdog=FakeWatchdog(),
+            clock=lambda: now[0],
+        )
+        submitted = runner.submit(self.job(), self.candidate_archive)
+        sleeps: list[float] = []
+
+        def advance(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] = "2026-10-28T12:31:00.000000+00:00"
+
+        expired = runner.run_watchdog(submitted.execution_id, sleeper=advance)
+
+        self.assertEqual(sleeps, [30.0])
+        self.assertEqual(expired.state, "failed")
+
+    def test_watchdog_enforces_the_exact_deadline_without_sleeping(self) -> None:
+        now = ["2026-10-28T12:00:00.000000+00:00"]
+        runner = RemoteRunner(
+            self.config,
+            docker=self.docker,
+            materializer=self.materializer,
+            watchdog=FakeWatchdog(),
+            clock=lambda: now[0],
+        )
+        submitted = runner.submit(self.job(), self.candidate_archive)
+        now[0] = "2026-10-28T12:30:00.000000+00:00"
+
+        expired = runner.run_watchdog(
+            submitted.execution_id,
+            sleeper=lambda _: self.fail("an exact deadline must not sleep"),
+        )
+
+        self.assertEqual(expired.state, "failed")
+        self.assertEqual(len(self.docker.cancelled), 1)
+
+    def test_watchdog_does_not_enforce_before_the_deadline(self) -> None:
+        now = ["2026-10-28T12:00:00.000000+00:00"]
+        runner = RemoteRunner(
+            self.config,
+            docker=self.docker,
+            materializer=self.materializer,
+            watchdog=FakeWatchdog(),
+            clock=lambda: now[0],
+        )
+        submitted = runner.submit(self.job(), self.candidate_archive)
+        now[0] = "2026-10-28T12:29:59.500000+00:00"
+        sleeps: list[float] = []
+
+        def reach_deadline(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] = "2026-10-28T12:30:00.000000+00:00"
+
+        expired = runner.run_watchdog(submitted.execution_id, sleeper=reach_deadline)
+
+        self.assertEqual(sleeps, [0.5])
+        self.assertEqual(expired.state, "failed")
+        self.assertEqual(len(self.docker.cancelled), 1)
+
+    def test_duplicate_watchdog_process_does_not_touch_the_job(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+
+        with patch(
+            "magic_glass_box.remote_runner.fcntl.flock",
+            side_effect=[BlockingIOError, None],
+        ):
+            outcome = self.runner.run_watchdog(
+                submitted.execution_id, sleeper=lambda _: None
+            )
+
+        self.assertIsNone(outcome)
+        self.assertEqual(self.docker.cancelled, [])
+
+    def test_watchdog_exits_with_the_existing_terminal_result(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+        self.docker.state = DockerState(
+            status="exited",
+            started_at="2026-10-28T12:00:01.000000+00:00",
+            finished_at="2026-10-28T12:00:05.000000+00:00",
+            exit_code=0,
+        )
+        terminal = self.runner.inspect(self.job(), submitted.execution_id)
+
+        observed = self.runner.run_watchdog(
+            submitted.execution_id,
+            sleeper=lambda _: self.fail("terminal watchdog must not sleep"),
+        )
+
+        self.assertEqual(observed, terminal)
+        lock = self.runner._job_directory(submitted.execution_id) / "watchdog.lock"
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
 
     def test_collect_captures_hostile_artifacts_through_result_boundary(self) -> None:
         submitted = self.runner.submit(self.job(), self.candidate_archive)
@@ -718,6 +893,66 @@ class RemoteRunnerTests(unittest.TestCase):
         self.assertEqual(evidence.artifact_count, 1)
         self.assertGreater(evidence.artifact_bytes, 0)
         self.assertNotIn(b"all tests passed", evidence.artifact_bundle)
+
+    def test_completed_artifact_upload_survives_container_removal(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+        self.docker.artifact_bundle = artifact_archive(
+            [("coverage.json", b"{}", "file")]
+        )
+        self.docker.state = DockerState(
+            status="exited",
+            started_at="2026-10-28T12:00:01.000000+00:00",
+            finished_at="2026-10-28T12:00:05.000000+00:00",
+            exit_code=0,
+        )
+        self.runner.inspect(self.job(), submitted.execution_id)
+        self.docker.state = None
+
+        evidence = self.runner.collect(self.job(), submitted.execution_id)
+
+        self.assertEqual(evidence.execution.state, "succeeded")
+        self.assertEqual(evidence.artifact_count, 1)
+
+    def test_collect_rejects_an_oversized_host_artifact_upload(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+        assert self.docker.artifact_path is not None
+        self.docker.artifact_path.write_bytes(b"x" * (1048576 + 1))
+        self.docker.state = DockerState(
+            status="exited",
+            started_at="2026-10-28T12:00:01.000000+00:00",
+            finished_at="2026-10-28T12:00:05.000000+00:00",
+            exit_code=0,
+        )
+
+        with self.assertRaisesRegex(RemoteRunnerError, "capture"):
+            self.runner.collect(self.job(), submitted.execution_id)
+
+    def test_artifact_upload_accepts_the_exact_byte_ceiling(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+        assert self.docker.artifact_path is not None
+        expected = b"x" * self.config.recipes["quality"].max_artifact_bytes
+        self.docker.artifact_path.write_bytes(expected)
+
+        observed = self.runner._read_artifact_upload(
+            submitted.execution_id, self.config.recipes["quality"]
+        )
+
+        self.assertEqual(observed, expected)
+
+    def test_artifact_upload_read_refuses_a_symlink(self) -> None:
+        submitted = self.runner.submit(self.job(), self.candidate_archive)
+        assert self.docker.artifact_path is not None
+        outside = self.root / "outside-artifact"
+        outside.write_bytes(b"not worker output")
+        self.docker.artifact_path.unlink()
+        self.docker.artifact_path.symlink_to(outside)
+
+        with self.assertRaisesRegex(RemoteRunnerError, "cannot be read"):
+            self.runner._read_artifact_upload(
+                submitted.execution_id, self.config.recipes["quality"]
+            )
+
+        self.assertEqual(outside.read_bytes(), b"not worker output")
 
     def test_collect_rejects_unsafe_worker_artifacts(self) -> None:
         submitted = self.runner.submit(self.job(), self.candidate_archive)
@@ -821,6 +1056,23 @@ class RemoteRunnerTests(unittest.TestCase):
         self.assertEqual(
             vars(invoked), {"command": "invoke", "config": self.config_path}
         )
+        watched = parser.parse_args(
+            [
+                "watchdog",
+                "--config",
+                str(self.config_path),
+                "--execution-id",
+                EXECUTION_ID,
+            ]
+        )
+        self.assertEqual(
+            vars(watched),
+            {
+                "command": "watchdog",
+                "config": self.config_path,
+                "execution_id": EXECUTION_ID,
+            },
+        )
 
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -841,6 +1093,32 @@ class RemoteRunnerTests(unittest.TestCase):
             result = remote_runner_main(["invoke", "--config", str(self.config_path)])
         self.assertEqual(result, 2)
         self.assertIn("request fields are invalid", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with (
+            patch.object(RemoteRunner, "run_watchdog", return_value=None) as watched,
+            contextlib.redirect_stdout(stdout),
+        ):
+            result = remote_runner_main(
+                [
+                    "watchdog",
+                    "--config",
+                    str(self.config_path),
+                    "--execution-id",
+                    EXECUTION_ID,
+                ]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {
+                "execution_id": EXECUTION_ID,
+                "outcome": "not_owner",
+                "result": None,
+                "schema_version": 1,
+            },
+        )
+        watched.assert_called_once_with(EXECUTION_ID)
 
 
 class CandidateArchiveBoundaryTests(unittest.TestCase):
@@ -1000,12 +1278,65 @@ class CandidateArchiveBoundaryTests(unittest.TestCase):
 
 
 class DockerCommandBoundaryTests(unittest.TestCase):
+    def test_deadline_watchdog_launch_is_fixed_detached_and_secret_free(self) -> None:
+        watchdog = DetachedDeadlineWatchdog(
+            Path("/private/runner.json"), Path("/private/state")
+        )
+        with patch("magic_glass_box.remote_runner.subprocess.Popen") as popen:
+            watchdog.arm(EXECUTION_ID)
+
+        command = popen.call_args.args[0]
+        options = popen.call_args.kwargs
+        self.assertEqual(
+            command,
+            [
+                sys.executable,
+                "-m",
+                "magic_glass_box.remote_runner",
+                "watchdog",
+                "--config",
+                "/private/runner.json",
+                "--execution-id",
+                EXECUTION_ID,
+            ],
+        )
+        self.assertEqual(options["cwd"], Path("/private/state"))
+        self.assertIs(options["stdin"], subprocess.DEVNULL)
+        self.assertIs(options["stdout"], subprocess.DEVNULL)
+        self.assertIs(options["stderr"], subprocess.DEVNULL)
+        self.assertTrue(options["close_fds"])
+        self.assertTrue(options["start_new_session"])
+        self.assertEqual(
+            options["env"],
+            {
+                "HOME": "/private/state",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "PATH": os.defpath,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+            },
+        )
+
+        with (
+            patch(
+                "magic_glass_box.remote_runner.subprocess.Popen",
+                side_effect=OSError("process table unavailable"),
+            ),
+            self.assertRaisesRegex(RemoteRunnerError, "cannot start"),
+        ):
+            watchdog.arm(EXECUTION_ID)
+
+        with self.assertRaisesRegex(RemoteRunnerError, "execution ID"):
+            watchdog.arm("not-an-execution-id")
+
     def test_create_uses_no_network_pinned_image_and_read_only_source(self) -> None:
         runner = CapturingCommandRunner()
         docker = DockerCLI(Path("/usr/bin/docker"), Path("/private/tmp/docker-client"))
         docker.runner = runner
 
         docker.create(
+            artifact_upload=Path("/private/tmp/artifact-upload.tar.gz"),
             command=("make", "quality"),
             container_name="mgb-test",
             cpu_millis=2000,
@@ -1050,10 +1381,13 @@ class DockerCommandBoundaryTests(unittest.TestCase):
                 "/workspace",
                 "--mount",
                 "type=bind,src=/private/tmp/workspace,dst=/workspace,readonly",
-                "--tmpfs",
-                "/mgb-artifacts:rw,noexec,nosuid,nodev,size=1048576",
+                "--mount",
+                "type=bind,src=/private/tmp/artifact-upload.tar.gz,"
+                "dst=/mgb-artifacts.tar.gz",
+                "--ulimit",
+                "fsize=1048576:1048576",
                 "--env",
-                "MGB_ARTIFACT_PATH=/mgb-artifacts/result.tar.gz",
+                "MGB_ARTIFACT_PATH=/mgb-artifacts.tar.gz",
                 "--log-driver",
                 "local",
                 "--log-opt",
@@ -1085,6 +1419,25 @@ class DockerCommandBoundaryTests(unittest.TestCase):
                 "timeout": 30.0,
             },
         )
+
+        docker.create(
+            artifact_upload=Path("/private/tmp/artifact-upload.tar.gz"),
+            command=("make", "quality"),
+            container_name="mgb-minimum-artifact",
+            cpu_millis=2000,
+            image_id=IMAGE_ID,
+            max_artifact_bytes=1,
+            memory_bytes=2147483648,
+            network_disabled=True,
+            pids_limit=256,
+            read_only_root=True,
+            timeout_seconds=1800,
+            user="65532:65532",
+            workspace=Path("/private/tmp/workspace"),
+        )
+        minimum_command = runner.calls[1]["command"]
+        assert isinstance(minimum_command, list)
+        self.assertIn("fsize=1:1", minimum_command)
 
     def test_image_policy_rejects_root_and_declared_volumes(self) -> None:
         runner = CapturingCommandRunner(
@@ -1182,6 +1535,19 @@ class DockerCommandBoundaryTests(unittest.TestCase):
             docker.create(command=["make"])
         with self.assertRaisesRegex(RemoteRunnerError, "CPU limit"):
             docker.create(command=("make",), cpu_millis="two")
+        with self.assertRaisesRegex(RemoteRunnerError, "upload path"):
+            docker.create(
+                command=("make",),
+                cpu_millis=1000,
+                artifact_upload="/private/upload",
+            )
+        with self.assertRaisesRegex(RemoteRunnerError, "artifact limit"):
+            docker.create(
+                command=("make",),
+                cpu_millis=1000,
+                artifact_upload=Path("/private/upload"),
+                max_artifact_bytes=0,
+            )
 
     def test_docker_state_rejects_unknown_status_timestamps_and_exit_codes(
         self,
