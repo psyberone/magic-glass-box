@@ -1147,6 +1147,44 @@ class ControlPlane:
     ) -> dict[str, Any]:
         return self.database.create_user(handle, display_name or handle)
 
+    def create_worker_storage_pool(
+        self,
+        name: str,
+        *,
+        backend: str,
+        capacity_bytes: int,
+        capacity_inodes: int,
+        created_by_handle: str,
+    ) -> dict[str, Any]:
+        creator = self.database.get_user(created_by_handle)
+        return self.database.create_worker_storage_pool(
+            name,
+            backend=backend,
+            capacity_bytes=capacity_bytes,
+            capacity_inodes=capacity_inodes,
+            created_by=creator["id"],
+        )
+
+    def get_worker_storage_pool(self, name: str) -> dict[str, Any]:
+        return self.database.get_worker_storage_pool(name)
+
+    def list_worker_storage_pools(self) -> list[dict[str, Any]]:
+        return self.database.list_worker_storage_pools()
+
+    def revoke_worker_storage_pool(
+        self,
+        name: str,
+        *,
+        expected_version: int,
+        revoked_by_handle: str,
+    ) -> dict[str, Any]:
+        revoker = self.database.get_user(revoked_by_handle)
+        return self.database.revoke_worker_storage_pool(
+            name,
+            expected_version=expected_version,
+            revoked_by=revoker["id"],
+        )
+
     def add_krab_instance(
         self, name: str, base_url: str, *, schema_contract: int = 7
     ) -> dict[str, Any]:

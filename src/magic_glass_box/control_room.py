@@ -147,6 +147,7 @@ class ControlRoom:
         users, instances, routes = self._identities(connection)
         projects = self._projects(connection)
         profiles = self._profiles(connection)
+        worker_storage_pools = self._worker_storage_pools(connection)
         provider_grants = self._provider_grants(connection, generated_at)
         work_items = self._work_items(connection)
         assignments = self._assignments(connection, generated_at)
@@ -259,6 +260,7 @@ class ControlRoom:
                 "krab_instances": instances,
                 "projects": projects,
                 "profiles": profiles,
+                "worker_storage_pools": worker_storage_pools,
                 "provider_grants": provider_grants,
                 "work_items": work_items,
                 "assignments": assignments,
@@ -413,6 +415,38 @@ class ControlRoom:
                 }
             )
         return profiles
+
+    @staticmethod
+    def _worker_storage_pools(
+        connection: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        pool_rows = connection.execute(
+            "SELECT id, name, backend, capacity_bytes, capacity_inodes, state, "
+            "version, created_by, revoked_by, created_at, updated_at, revoked_at "
+            "FROM worker_storage_pools ORDER BY name"
+        ).fetchall()
+        reservation_rows = connection.execute(
+            "SELECT r.id, r.pool_id, r.attempt_id, a.run_id, r.max_bytes, "
+            "r.max_inodes, r.state, r.version, r.enforcement_sha256, "
+            "r.created_at, r.activated_at FROM worker_storage_reservations r "
+            "JOIN run_attempts a ON a.id = r.attempt_id "
+            "WHERE r.state IN ('reserved', 'active') ORDER BY r.created_at, r.id"
+        ).fetchall()
+        by_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in reservation_rows:
+            by_pool[row["pool_id"]].append(dict(row))
+        pools = []
+        for row in pool_rows:
+            reservations = by_pool.get(row["id"], [])
+            pools.append(
+                {
+                    **dict(row),
+                    "reserved_bytes": sum(item["max_bytes"] for item in reservations),
+                    "reserved_inodes": sum(item["max_inodes"] for item in reservations),
+                    "reservations": reservations,
+                }
+            )
+        return pools
 
     @staticmethod
     def _provider_grants(

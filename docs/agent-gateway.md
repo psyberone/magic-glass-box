@@ -81,13 +81,16 @@ Desktop the same fail-closed protocol without granting worker networking or a
 writable response path. Every live harness proves two large bidirectional
 round trips through this exact path before loading remote-provider credentials.
 
-The request files are nevertheless writable host storage. The executor fails
-closed unless a trusted embedding admits the request under an external hard
-byte-and-inode quota. Until the CLI has such an admission provider, launching a
-gateway worker requires `--allow-unenforced-worker-storage`. That flag accepts
-the physical-storage risk; it does not turn the protocol's per-frame limits
-into a filesystem quota. See [results.md](results.md) for the matching
-copy-on-write workspace boundary.
+The request files are nevertheless writable worker storage. The executor fails
+closed unless a trusted embedding admits them under an external hard
+byte-and-inode quota. M19A.1 now records profile demand, deployment pools, and
+atomic reservations, but it does not yet provide the quota transport.
+Launching a gateway worker therefore still requires
+`--allow-unenforced-worker-storage`. That flag accepts the physical-storage
+risk; neither it nor a ledger-only reservation turns per-frame limits into a
+filesystem quota. See [worker-storage.md](worker-storage.md) for the checkpoint
+boundary and [results.md](results.md) for the matching copy-on-write workspace
+boundary.
 
 A commit is a newline-terminated, canonical JSON object:
 

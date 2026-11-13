@@ -448,6 +448,13 @@ class ControlRoomTests(unittest.TestCase):
         )
 
     def test_snapshot_redacts_private_fields_present_in_the_fixture(self) -> None:
+        storage_pool = self.database.create_worker_storage_pool(
+            "Local enforced storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=512 * 1024 * 1024,
+            capacity_inodes=32768,
+            created_by=self.user["id"],
+        )
         run, attempt = self.start_run()
         assignment = self.database.create_work_assignment(
             run["id"],
@@ -537,6 +544,28 @@ class ControlRoomTests(unittest.TestCase):
         self.assertEqual(snapshot["interactions"][0]["id"], interaction["id"])
         self.assertEqual(snapshot["retained_results"][0]["id"], result["id"])
         self.assertEqual(snapshot["run_authorities"][0]["grant_id"], self.grant["id"])
+        self.assertEqual(
+            snapshot["worker_storage_pools"],
+            [
+                {
+                    "id": storage_pool["id"],
+                    "name": storage_pool["name"],
+                    "backend": "docker_tmpfs_v1",
+                    "capacity_bytes": 512 * 1024 * 1024,
+                    "capacity_inodes": 32768,
+                    "state": "active",
+                    "version": 1,
+                    "created_by": self.user["id"],
+                    "revoked_by": None,
+                    "created_at": storage_pool["created_at"],
+                    "updated_at": storage_pool["updated_at"],
+                    "revoked_at": None,
+                    "reserved_bytes": 0,
+                    "reserved_inodes": 0,
+                    "reservations": [],
+                }
+            ],
+        )
         self.assertEqual(snapshot["krab"]["status"], "not_refreshed")
         attention = {entry["kind"] for entry in snapshot["attention"]}
         self.assertTrue(
@@ -555,6 +584,7 @@ class ControlRoomTests(unittest.TestCase):
                 "krab_instances",
                 "projects",
                 "profiles",
+                "worker_storage_pools",
                 "provider_grants",
                 "provider_budgets",
                 "provider_recoveries",
@@ -2203,6 +2233,7 @@ class ControlRoomTests(unittest.TestCase):
             "krab_instances",
             "projects",
             "profiles",
+            "worker_storage_pools",
             "provider_grants",
             "provider_recoveries",
             "work_items",
@@ -2221,6 +2252,52 @@ class ControlRoomTests(unittest.TestCase):
             "advisory_executions",
         ):
             self.assertEqual(snapshot[collection], [])
+
+    def test_snapshot_projects_live_worker_storage_reservations(self) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Local enforced storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=512 * 1024 * 1024,
+            capacity_inodes=32768,
+            created_by=self.user["id"],
+        )
+        run = self.create_run()
+        attempt = self.database.begin_run_attempt(
+            run["id"],
+            runtime_adapter="docker",
+            owner_id="storage-owner",
+            expected_run_version=run["version"],
+        )
+        reservation = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=attempt["id"],
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=4096,
+        )
+
+        snapshot = ControlRoom(self.database).snapshot()
+
+        projected = snapshot["worker_storage_pools"][0]
+        self.assertEqual(projected["reserved_bytes"], 64 * 1024 * 1024)
+        self.assertEqual(projected["reserved_inodes"], 4096)
+        self.assertEqual(
+            projected["reservations"],
+            [
+                {
+                    "id": reservation["id"],
+                    "pool_id": pool["id"],
+                    "attempt_id": attempt["id"],
+                    "run_id": run["id"],
+                    "max_bytes": 64 * 1024 * 1024,
+                    "max_inodes": 4096,
+                    "state": "reserved",
+                    "version": 1,
+                    "enforcement_sha256": None,
+                    "created_at": reservation["created_at"],
+                    "activated_at": None,
+                }
+            ],
+        )
 
     def test_snapshot_projects_discovery_authority_after_process_replacement(
         self,

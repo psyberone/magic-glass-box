@@ -410,6 +410,54 @@ class AgentProfileTests(unittest.TestCase):
                 }
             )
 
+    def test_profile_pins_strict_worker_storage_demand(self) -> None:
+        legacy = AgentProfileSpec.from_mapping(
+            {"image": "agent@sha256:abc", "command": ["agent"]}
+        )
+        bounded = AgentProfileSpec.from_mapping(
+            {
+                **legacy.to_dict(),
+                "worker_storage": {
+                    "max_bytes": 64 * 1024 * 1024,
+                    "max_inodes": 4096,
+                },
+            }
+        )
+
+        self.assertIsNone(legacy.worker_storage)
+        self.assertNotIn("worker_storage", legacy.to_dict())
+        self.assertEqual(bounded.worker_storage.max_bytes, 64 * 1024 * 1024)
+        self.assertEqual(bounded.worker_storage.max_inodes, 4096)
+        self.assertEqual(
+            bounded.to_dict()["worker_storage"],
+            {"max_bytes": 64 * 1024 * 1024, "max_inodes": 4096},
+        )
+        self.assertEqual(AgentProfileSpec.from_mapping(bounded.to_dict()), bounded)
+
+        for value in (
+            True,
+            {},
+            {"max_bytes": 64 * 1024 * 1024},
+            {"max_bytes": True, "max_inodes": 4096},
+            {"max_bytes": 1024, "max_inodes": 4096},
+            {"max_bytes": 64 * 1024 * 1024, "max_inodes": 1},
+            {
+                "max_bytes": 64 * 1024 * 1024,
+                "max_inodes": 4096,
+                "soft": True,
+            },
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValidationError, "worker_storage"),
+            ):
+                AgentProfileSpec.from_mapping(
+                    {
+                        **legacy.to_dict(),
+                        "worker_storage": value,
+                    }
+                )
+
     def test_vendor_runtime_requires_one_explicit_provider_transport(self) -> None:
         valid = {
             "image": "agent@sha256:abc",

@@ -3402,7 +3402,8 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: planned in two bounded checkpoints after M18 exits**
+**Status: active; M19A.1 storage authority is complete and M19A.2 is next,
+followed by M19A.3 and M19B**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3410,6 +3411,29 @@ containerizing the remote runner then changes deployment mechanics without
 inventing a second authority model.
 
 ### M19A: quota-backed worker storage admission
+
+M19A is implemented in three honest checkpoints. M19A.1 adds the portable
+authority seam only: profile-pinned byte/inode demand, an operator-registered
+pool, atomic aggregate reservation, immutable lifecycle evidence, and restart
+reconciliation inputs. It does not claim that a filesystem quota exists.
+M19A.2 supplies the reference Docker transport: hard byte and inode ceilings
+cover the copy-on-write workspace and worker-writable gateway request files;
+trusted seed/export paths cross the worker boundary once under bounded checks.
+M19A.3 wires cleanup and restart reconciliation through the coordinator and
+runs the local exhaustion/concurrency/live proof. A checkpoint cannot satisfy
+the milestone exit on its own.
+
+M19A.1 completed on 2026-11-13. Schema 55 records profile-pinned byte/inode
+demand, operator-registered Docker-tmpfs pool authority, atomic per-attempt
+reservations, activation evidence, bounded release measurements, immutable
+lifecycle events, CLI/service operations, and control-room visibility. The
+exact checkpoint passed 1,784 tests with 87% branch-aware coverage overall and
+94% coverage for the new storage ledger. Focused mutation killed all 619
+behavior-changing ledger mutants; the 207 raw survivors were exhaustively
+classified as 134 SQLite case-only equivalents and 73 diagnostic-only label or
+message rewrites. This checkpoint remains accounting authority, not filesystem
+enforcement: M19A.2 must activate it through the hard-quota transport before
+the unenforced-storage escape can be retired.
 
 - Replace the interim local-executor storage escape with a quota-backed worker
   storage transport or admission controller that enforces aggregate byte and

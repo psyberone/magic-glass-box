@@ -4,6 +4,26 @@ import sqlite3
 
 
 def downgrade_workflow_policy_activation(connection: sqlite3.Connection) -> None:
+    worker_storage = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' "
+        "AND name = 'worker_storage_pools'"
+    ).fetchone()
+    if worker_storage is not None:
+        connection.executescript(
+            """
+            DROP TRIGGER IF EXISTS worker_storage_reservation_event_immutable_delete;
+            DROP TRIGGER IF EXISTS worker_storage_reservation_event_immutable_update;
+            DROP TRIGGER IF EXISTS worker_storage_pool_event_immutable_delete;
+            DROP TRIGGER IF EXISTS worker_storage_pool_event_immutable_update;
+            DROP TRIGGER IF EXISTS worker_storage_reservation_identity_immutable;
+            DROP TRIGGER IF EXISTS worker_storage_pool_identity_immutable;
+            DROP INDEX IF EXISTS worker_storage_reservation_pool_state;
+            DROP TABLE IF EXISTS worker_storage_reservation_events;
+            DROP TABLE IF EXISTS worker_storage_reservations;
+            DROP TABLE IF EXISTS worker_storage_pool_events;
+            DROP TABLE IF EXISTS worker_storage_pools;
+            """
+        )
     krab_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(krab_instances)")
     }

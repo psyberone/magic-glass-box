@@ -1089,6 +1089,51 @@ class GatewayCapability(StrEnum):
     WORK_ASSIGNMENT_COMPLETE = "work.assignment.complete"
 
 
+MIN_WORKER_STORAGE_BYTES = 16 * 1024 * 1024
+MAX_WORKER_STORAGE_BYTES = 64 * 1024 * 1024 * 1024
+MIN_WORKER_STORAGE_INODES = 128
+MAX_WORKER_STORAGE_INODES = 1_000_000
+
+
+@dataclass(frozen=True)
+class WorkerStorageSpec:
+    """Portable hard-limit demand for one worker-writable workspace."""
+
+    max_bytes: int
+    max_inodes: int
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> WorkerStorageSpec:
+        if not isinstance(value, dict) or set(value) != {"max_bytes", "max_inodes"}:
+            raise ValidationError(
+                "worker_storage must contain exactly max_bytes and max_inodes"
+            )
+        max_bytes = value["max_bytes"]
+        max_inodes = value["max_inodes"]
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not MIN_WORKER_STORAGE_BYTES <= max_bytes <= MAX_WORKER_STORAGE_BYTES
+        ):
+            raise ValidationError(
+                "worker_storage max_bytes must be between "
+                f"{MIN_WORKER_STORAGE_BYTES} and {MAX_WORKER_STORAGE_BYTES}"
+            )
+        if (
+            isinstance(max_inodes, bool)
+            or not isinstance(max_inodes, int)
+            or not MIN_WORKER_STORAGE_INODES <= max_inodes <= MAX_WORKER_STORAGE_INODES
+        ):
+            raise ValidationError(
+                "worker_storage max_inodes must be between "
+                f"{MIN_WORKER_STORAGE_INODES} and {MAX_WORKER_STORAGE_INODES}"
+            )
+        return cls(max_bytes=max_bytes, max_inodes=max_inodes)
+
+    def to_dict(self) -> dict[str, int]:
+        return {"max_bytes": self.max_bytes, "max_inodes": self.max_inodes}
+
+
 PROVIDER_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$")
 PROVIDER_RESERVED_HEADERS = {
@@ -1335,6 +1380,7 @@ class AgentProfileSpec:
     runtime_adapter: str = "command"
     runtime_provider_grant: str | None = None
     provider_invocation_limit: int | None = None
+    worker_storage: WorkerStorageSpec | None = None
     workspace_mode: WorkspaceMode = WorkspaceMode.COPY_ON_WRITE
     network_mode: NetworkMode = NetworkMode.GATEWAY_ONLY
     credential_names: tuple[str, ...] = ()
@@ -1350,6 +1396,7 @@ class AgentProfileSpec:
             "runtime_adapter",
             "runtime_provider_grant",
             "provider_invocation_limit",
+            "worker_storage",
             "workspace_mode",
             "network_mode",
             "credential_names",
@@ -1369,6 +1416,7 @@ class AgentProfileSpec:
             runtime_adapter=value.get("runtime_adapter", "command"),
             runtime_provider_grant=value.get("runtime_provider_grant"),
             provider_invocation_limit=value.get("provider_invocation_limit"),
+            worker_storage=value.get("worker_storage"),
             workspace_mode=value.get(
                 "workspace_mode", WorkspaceMode.COPY_ON_WRITE.value
             ),
@@ -1386,6 +1434,7 @@ class AgentProfileSpec:
         runtime_adapter: object = "command",
         runtime_provider_grant: object = None,
         provider_invocation_limit: object = None,
+        worker_storage: object = None,
         workspace_mode: str = WorkspaceMode.COPY_ON_WRITE,
         network_mode: str = NetworkMode.GATEWAY_ONLY,
         credential_names: Sequence[object] = (),
@@ -1417,6 +1466,9 @@ class AgentProfileSpec:
                     "provider_invocation_limit must be between 1 and 10000"
                 )
             invocation_limit = provider_invocation_limit
+        storage = None
+        if worker_storage is not None:
+            storage = WorkerStorageSpec.from_mapping(worker_storage)
         credential_tuple = tuple(
             require_string(value, field="credential name", max_bytes=128)
             for value in credential_names
@@ -1507,6 +1559,7 @@ class AgentProfileSpec:
             runtime_adapter=adapter,
             runtime_provider_grant=provider_grant,
             provider_invocation_limit=invocation_limit,
+            worker_storage=storage,
             workspace_mode=workspace,
             network_mode=network,
             credential_names=credential_tuple,
@@ -1527,6 +1580,8 @@ class AgentProfileSpec:
             result["runtime_provider_grant"] = self.runtime_provider_grant
         if self.provider_invocation_limit is not None:
             result["provider_invocation_limit"] = self.provider_invocation_limit
+        if self.worker_storage is not None:
+            result["worker_storage"] = self.worker_storage.to_dict()
         if self.gateway_capabilities:
             result["gateway_capabilities"] = [
                 capability.value for capability in self.gateway_capabilities

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-SCHEMA_VERSION = 54
+SCHEMA_VERSION = 55
 STATE_DIRECTORY_NAME = "magic-glass-box"
 DATABASE_FILENAME = "control-plane.db"
 LEGACY_STATE_DIRECTORY_NAME = "hexadecapus"
@@ -7111,6 +7111,153 @@ BEGIN
 END;
 """
 
+WORKER_STORAGE_SCHEMA = """
+CREATE TABLE worker_storage_pools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    backend TEXT NOT NULL CHECK (backend IN ('docker_tmpfs_v1')),
+    capacity_bytes INTEGER NOT NULL CHECK (
+        capacity_bytes BETWEEN 16777216 AND 70368744177664
+    ),
+    capacity_inodes INTEGER NOT NULL CHECK (
+        capacity_inodes BETWEEN 128 AND 1000000000
+    ),
+    state TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    created_by TEXT NOT NULL,
+    revoked_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revoked_at TEXT,
+    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY (revoked_by) REFERENCES users(id) ON DELETE RESTRICT,
+    CHECK (
+        (state = 'active' AND revoked_by IS NULL AND revoked_at IS NULL)
+        OR (state = 'revoked' AND revoked_by IS NOT NULL AND revoked_at IS NOT NULL)
+    )
+) STRICT;
+
+CREATE TABLE worker_storage_pool_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    kind TEXT NOT NULL CHECK (kind IN ('registered', 'revoked')),
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (pool_id, sequence),
+    FOREIGN KEY (pool_id) REFERENCES worker_storage_pools(id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE TABLE worker_storage_reservations (
+    id TEXT PRIMARY KEY,
+    pool_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE,
+    max_bytes INTEGER NOT NULL CHECK (
+        max_bytes BETWEEN 16777216 AND 68719476736
+    ),
+    max_inodes INTEGER NOT NULL CHECK (
+        max_inodes BETWEEN 128 AND 1000000
+    ),
+    state TEXT NOT NULL CHECK (state IN ('reserved', 'active', 'released')),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    enforcement_json TEXT,
+    enforcement_sha256 TEXT,
+    measured_bytes INTEGER CHECK (measured_bytes >= 0),
+    measured_inodes INTEGER CHECK (measured_inodes >= 0),
+    release_reason TEXT CHECK (
+        release_reason IN ('completed', 'failed', 'cancelled', 'reconciled')
+    ),
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    released_at TEXT,
+    FOREIGN KEY (pool_id)
+        REFERENCES worker_storage_pools(id) ON DELETE RESTRICT,
+    FOREIGN KEY (attempt_id) REFERENCES run_attempts(id) ON DELETE RESTRICT,
+    CHECK (
+        (
+            state = 'reserved'
+            AND enforcement_json IS NULL
+            AND enforcement_sha256 IS NULL
+            AND measured_bytes IS NULL
+            AND measured_inodes IS NULL
+            AND release_reason IS NULL
+            AND activated_at IS NULL
+            AND released_at IS NULL
+        ) OR (
+            state = 'active'
+            AND enforcement_json IS NOT NULL
+            AND enforcement_sha256 IS NOT NULL
+            AND measured_bytes IS NULL
+            AND measured_inodes IS NULL
+            AND release_reason IS NULL
+            AND activated_at IS NOT NULL
+            AND released_at IS NULL
+        ) OR (
+            state = 'released'
+            AND measured_bytes IS NOT NULL
+            AND measured_inodes IS NOT NULL
+            AND release_reason IS NOT NULL
+            AND released_at IS NOT NULL
+            AND (
+                (activated_at IS NULL AND enforcement_json IS NULL
+                    AND enforcement_sha256 IS NULL)
+                OR (activated_at IS NOT NULL AND enforcement_json IS NOT NULL
+                    AND enforcement_sha256 IS NOT NULL)
+            )
+        )
+    )
+) STRICT;
+
+CREATE TABLE worker_storage_reservation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    kind TEXT NOT NULL CHECK (kind IN ('reserved', 'activated', 'released')),
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (reservation_id, sequence),
+    FOREIGN KEY (reservation_id)
+        REFERENCES worker_storage_reservations(id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX worker_storage_reservation_pool_state
+    ON worker_storage_reservations(pool_id, state);
+
+CREATE TRIGGER worker_storage_pool_identity_immutable
+BEFORE UPDATE OF id, name, backend, capacity_bytes, capacity_inodes, created_by,
+    created_at
+ON worker_storage_pools
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage pool identity is immutable');
+END;
+CREATE TRIGGER worker_storage_reservation_identity_immutable
+BEFORE UPDATE OF id, pool_id, attempt_id, max_bytes, max_inodes, created_at
+ON worker_storage_reservations
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage reservation identity is immutable');
+END;
+CREATE TRIGGER worker_storage_pool_event_immutable_update
+BEFORE UPDATE ON worker_storage_pool_events
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage pool events are immutable');
+END;
+CREATE TRIGGER worker_storage_pool_event_immutable_delete
+BEFORE DELETE ON worker_storage_pool_events
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage pool events are immutable');
+END;
+CREATE TRIGGER worker_storage_reservation_event_immutable_update
+BEFORE UPDATE ON worker_storage_reservation_events
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage reservation events are immutable');
+END;
+CREATE TRIGGER worker_storage_reservation_event_immutable_delete
+BEFORE DELETE ON worker_storage_reservation_events
+BEGIN
+    SELECT RAISE(ABORT, 'Worker storage reservation events are immutable');
+END;
+"""
+
 SCHEMA_V37 = (
     SCHEMA_V1
     + INTERACTION_SCHEMA
@@ -7171,7 +7318,8 @@ SCHEMA_V50 = SCHEMA_V49 + WORKFLOW_CORRECTION_CEILING_EXTENSION_SCHEMA
 SCHEMA_V51 = SCHEMA_V50 + WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA
 SCHEMA_V52 = SCHEMA_V51 + WORKFLOW_ACCEPTED_CONTRACT_RECONCILIATION_SCHEMA
 SCHEMA_V53 = SCHEMA_V52 + ATTEMPT_FAILURE_CLASS_SCHEMA
-SCHEMA = SCHEMA_V53 + KRAB_SCHEMA_CONTRACT_SCHEMA
+SCHEMA_V54 = SCHEMA_V53 + KRAB_SCHEMA_CONTRACT_SCHEMA
+SCHEMA = SCHEMA_V54 + WORKER_STORAGE_SCHEMA
 MIGRATIONS = {
     1: INTERACTION_SCHEMA,
     2: WORK_ITEM_SCHEMA,
@@ -7226,4 +7374,5 @@ MIGRATIONS = {
     51: WORKFLOW_ACCEPTED_CONTRACT_RECONCILIATION_SCHEMA,
     52: ATTEMPT_FAILURE_CLASS_SCHEMA,
     53: KRAB_SCHEMA_CONTRACT_SCHEMA,
+    54: WORKER_STORAGE_SCHEMA,
 }

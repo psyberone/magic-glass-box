@@ -372,6 +372,14 @@ class DatabaseCore:
                 ("projects", "SELECT COUNT(*) FROM projects"),
                 ("agent_profiles", "SELECT COUNT(*) FROM agent_profiles"),
                 (
+                    "worker_storage_pools",
+                    "SELECT COUNT(*) FROM worker_storage_pools",
+                ),
+                (
+                    "worker_storage_reservations",
+                    "SELECT COUNT(*) FROM worker_storage_reservations",
+                ),
+                (
                     "inference_connectors",
                     "SELECT COUNT(*) FROM inference_connectors",
                 ),

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -12,6 +15,7 @@ from unittest import mock
 from magic_glass_box.db import (
     SCHEMA,
     SCHEMA_VERSION,
+    ConcurrentUpdateError,
     ConflictError,
     Database,
     NotFoundError,
@@ -32,6 +36,11 @@ from magic_glass_box.storage.schema import (
     ATTEMPT_OWNER_AUDIT_SCHEMA,
     PROVIDER_BUDGET_SCHEMA,
     RECOVERY_CHECKPOINT_SCHEMA,
+)
+from magic_glass_box.storage.worker_storage import (
+    MAX_ENFORCEMENT_EVIDENCE_BYTES,
+    MAX_POOL_BYTES,
+    MAX_POOL_INODES,
 )
 
 OWNER_ID = "orchestrator-test-owner"
@@ -94,6 +103,655 @@ class RunAttemptTests(unittest.TestCase):
             source_revision="main",
             krab_session_id="ses_" + "3" * 32,
         )
+
+    def create_additional_run(self, suffix: str) -> dict[str, object]:
+        work_item = self.database.import_work_item(
+            project_key="box-project",
+            envelope=WorkItemEnvelope.from_mapping(
+                {
+                    "schema_version": 1,
+                    "source": "manual",
+                    "external_id": f"attempt-test-{suffix}",
+                    "source_updated_at": "2026-11-13T12:00:00Z",
+                    "title": f"Storage reservation {suffix}",
+                    "brief": "Exercise atomic worker-storage admission.",
+                }
+            ),
+            imported_by=self.user["id"],
+        )
+        return self.database.create_run(
+            project_key="box-project",
+            profile_name="Worker",
+            work_item_id=work_item["id"],
+            requested_by=self.user["id"],
+            source_revision="main",
+            krab_session_id="ses_" + suffix * 32,
+        )
+
+    def test_worker_storage_reservations_are_atomic_versioned_and_audited(
+        self,
+    ) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Local enforced storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=128 * 1024 * 1024,
+            capacity_inodes=8192,
+            created_by=self.user["id"],
+        )
+        self.assertTrue(pool["id"].startswith("wsp_"))
+        registered_events = self.database.list_worker_storage_pool_events(pool["id"])
+        self.assertEqual(len(registered_events), 1)
+        self.assertEqual(
+            registered_events[0],
+            {
+                "sequence": 1,
+                "kind": "registered",
+                "metadata": {
+                    "backend": "docker_tmpfs_v1",
+                    "capacity_bytes": 128 * 1024 * 1024,
+                    "capacity_inodes": 8192,
+                    "created_by": self.user["id"],
+                },
+                "created_at": pool["created_at"],
+            },
+        )
+        first_run = self.create_run()
+        first_attempt = self.database.begin_run_attempt(
+            first_run["id"],
+            runtime_adapter="docker",
+            owner_id=OWNER_ID,
+            expected_run_version=1,
+        )
+        second_run = self.create_additional_run("4")
+        second_attempt = self.database.begin_run_attempt(
+            second_run["id"],
+            runtime_adapter="docker",
+            owner_id=OWNER_ID,
+            expected_run_version=1,
+        )
+
+        reservation = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=first_attempt["id"],
+            max_bytes=96 * 1024 * 1024,
+            max_inodes=6144,
+        )
+        self.assertTrue(reservation["id"].startswith("wsr_"))
+        self.assertEqual(reservation["state"], "reserved")
+        self.assertEqual(reservation["version"], 1)
+        self.assertEqual(reservation["run_id"], first_run["id"])
+        self.assertIsNone(reservation["enforcement"])
+        self.assertNotIn("enforcement_json", reservation)
+        self.assertEqual(
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id=first_attempt["id"],
+                max_bytes=96 * 1024 * 1024,
+                max_inodes=6144,
+            )["id"],
+            reservation["id"],
+        )
+        with self.assertRaisesRegex(ConflictError, "capacity"):
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id=second_attempt["id"],
+                max_bytes=64 * 1024 * 1024,
+                max_inodes=4096,
+            )
+
+        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 1"):
+            self.database.activate_worker_storage(
+                reservation["id"],
+                expected_version=2,
+                evidence={"backend": "docker_tmpfs_v1"},
+            )
+        with self.assertRaisesRegex(ConflictError, "backend changed"):
+            self.database.activate_worker_storage(
+                reservation["id"],
+                expected_version=1,
+                evidence={"backend": "substituted"},
+            )
+
+        enforcement = {
+            "backend": "docker_tmpfs_v1",
+            "container_id": "a" * 64,
+            "workspace_mount": "size=100663296,nr_inodes=6144",
+        }
+        active = self.database.activate_worker_storage(
+            reservation["id"],
+            expected_version=1,
+            evidence=enforcement,
+        )
+        self.assertEqual(active["state"], "active")
+        self.assertEqual(active["version"], 2)
+        self.assertEqual(active["enforcement"], enforcement)
+        self.assertNotIn("enforcement_json", active)
+        self.assertEqual(
+            active["enforcement_sha256"],
+            hashlib.sha256(
+                json.dumps(enforcement, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id=first_attempt["id"],
+                max_bytes=96 * 1024 * 1024,
+                max_inodes=6144,
+            )["id"],
+            reservation["id"],
+        )
+        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 2"):
+            self.database.release_worker_storage(
+                reservation["id"],
+                expected_version=1,
+                measured_bytes=0,
+                measured_inodes=0,
+                reason="failed",
+            )
+        with self.assertRaisesRegex(ConflictError, "measurement"):
+            self.database.release_worker_storage(
+                reservation["id"],
+                expected_version=2,
+                measured_bytes=96 * 1024 * 1024 + 1,
+                measured_inodes=1,
+                reason="completed",
+            )
+        released = self.database.release_worker_storage(
+            reservation["id"],
+            expected_version=2,
+            measured_bytes=48 * 1024 * 1024,
+            measured_inodes=3072,
+            reason="completed",
+        )
+        self.assertEqual(released["state"], "released")
+        self.assertEqual(released["version"], 3)
+        self.assertEqual(released["measured_bytes"], 48 * 1024 * 1024)
+        self.assertEqual(released["measured_inodes"], 3072)
+        self.assertEqual(released["release_reason"], "completed")
+        self.assertEqual(released["enforcement"], enforcement)
+
+        second = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=second_attempt["id"],
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=4096,
+        )
+        self.assertEqual(second["state"], "reserved")
+        with self.assertRaisesRegex(ConflictError, "live reservations"):
+            self.database.revoke_worker_storage_pool(
+                pool["name"], expected_version=1, revoked_by=self.user["id"]
+            )
+        events = self.database.list_worker_storage_events(reservation["id"])
+        self.assertEqual(
+            [(event["sequence"], event["kind"]) for event in events],
+            [(1, "reserved"), (2, "activated"), (3, "released")],
+        )
+        self.assertEqual(
+            events[0]["metadata"],
+            {
+                "backend": "docker_tmpfs_v1",
+                "max_bytes": 96 * 1024 * 1024,
+                "max_inodes": 6144,
+                "pool_name": pool["name"],
+            },
+        )
+        self.assertEqual(events[1]["metadata"], enforcement)
+        self.assertEqual(
+            events[2]["metadata"],
+            {
+                "measured_bytes": 48 * 1024 * 1024,
+                "measured_inodes": 3072,
+                "reason": "completed",
+            },
+        )
+        for event in events:
+            self.assertEqual(set(event), {"sequence", "kind", "metadata", "created_at"})
+        with self.database.connect() as connection:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                connection.execute(
+                    "UPDATE worker_storage_reservation_events "
+                    "SET kind = 'released' WHERE reservation_id = ?",
+                    (reservation["id"],),
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+                connection.execute(
+                    "DELETE FROM worker_storage_reservation_events "
+                    "WHERE reservation_id = ?",
+                    (reservation["id"],),
+                )
+
+    def test_concurrent_worker_storage_reservations_cannot_oversubscribe(self) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Concurrent storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=64 * 1024 * 1024,
+            capacity_inodes=4096,
+            created_by=self.user["id"],
+        )
+        attempts = []
+        for suffix in ("5", "6"):
+            run = self.create_additional_run(suffix)
+            attempts.append(
+                self.database.begin_run_attempt(
+                    run["id"],
+                    runtime_adapter="docker",
+                    owner_id=OWNER_ID,
+                    expected_run_version=1,
+                )
+            )
+        barrier = threading.Barrier(2)
+
+        def reserve(attempt_id: str) -> str:
+            barrier.wait(timeout=5)
+            try:
+                return self.database.reserve_worker_storage(
+                    pool_name=pool["name"],
+                    attempt_id=attempt_id,
+                    max_bytes=64 * 1024 * 1024,
+                    max_inodes=4096,
+                )["id"]
+            except ConflictError:
+                return "capacity-refused"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(
+                executor.map(reserve, (attempts[0]["id"], attempts[1]["id"]))
+            )
+
+        self.assertEqual(outcomes.count("capacity-refused"), 1)
+        self.assertEqual(sum(outcome.startswith("wsr_") for outcome in outcomes), 1)
+        current = self.database.get_worker_storage_pool(pool["name"])
+        self.assertEqual(current["reserved_bytes"], 64 * 1024 * 1024)
+        self.assertEqual(current["reserved_inodes"], 4096)
+
+    def test_worker_storage_pool_revocation_is_versioned_and_audited(self) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Revocable storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=64 * 1024 * 1024,
+            capacity_inodes=4096,
+            created_by=self.user["id"],
+        )
+        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 1"):
+            self.database.revoke_worker_storage_pool(
+                pool["name"], expected_version=2, revoked_by=self.user["id"]
+            )
+
+        revoked = self.database.revoke_worker_storage_pool(
+            pool["name"], expected_version=1, revoked_by=self.user["id"]
+        )
+        self.assertEqual(revoked["state"], "revoked")
+        self.assertEqual(revoked["version"], 2)
+        self.assertEqual(revoked["revoked_by"], self.user["id"])
+        events = self.database.list_worker_storage_pool_events(pool["id"])
+        self.assertEqual(
+            [(event["sequence"], event["kind"]) for event in events],
+            [(1, "registered"), (2, "revoked")],
+        )
+        self.assertEqual(events[1]["metadata"], {"revoked_by": self.user["id"]})
+        self.assertEqual(events[1]["created_at"], revoked["revoked_at"])
+        self.assertEqual(
+            {
+                item["name"]: item["state"]
+                for item in self.database.list_worker_storage_pools()
+            },
+            {pool["name"]: "revoked"},
+        )
+        with (
+            self.database.connect() as connection,
+            self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"),
+        ):
+            connection.execute(
+                "DELETE FROM worker_storage_pool_events WHERE pool_id = ?",
+                (pool["id"],),
+            )
+        run = self.create_run()
+        attempt = self.database.begin_run_attempt(
+            run["id"],
+            runtime_adapter="docker",
+            owner_id=OWNER_ID,
+            expected_run_version=1,
+        )
+        with self.assertRaisesRegex(ConflictError, "not active"):
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id=attempt["id"],
+                max_bytes=64 * 1024 * 1024,
+                max_inodes=4096,
+            )
+
+    def test_worker_storage_authority_rejects_invalid_lifecycle_inputs(self) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Strict storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=128 * 1024 * 1024,
+            capacity_inodes=8192,
+            created_by=self.user["id"],
+        )
+        with self.assertRaisesRegex(ConflictError, "already exists"):
+            self.database.create_worker_storage_pool(
+                pool["name"],
+                backend="docker_tmpfs_v1",
+                capacity_bytes=128 * 1024 * 1024,
+                capacity_inodes=8192,
+                created_by=self.user["id"],
+            )
+        with self.assertRaisesRegex(ValidationError, "backend"):
+            self.database.create_worker_storage_pool(
+                "Unknown backend",
+                backend="host_bind",
+                capacity_bytes=128 * 1024 * 1024,
+                capacity_inodes=8192,
+                created_by=self.user["id"],
+            )
+        for expected_version in (True, 0, "1"):
+            with (
+                self.subTest(expected_version=expected_version),
+                self.assertRaisesRegex(ValidationError, "positive integer"),
+            ):
+                self.database.revoke_worker_storage_pool(
+                    pool["name"],
+                    expected_version=expected_version,
+                    revoked_by=self.user["id"],
+                )
+        run = self.create_run()
+        attempt = self.database.begin_run_attempt(
+            run["id"],
+            runtime_adapter="docker",
+            owner_id=OWNER_ID,
+            expected_run_version=1,
+        )
+        with self.assertRaises(NotFoundError):
+            self.database.reserve_worker_storage(
+                pool_name="Missing pool",
+                attempt_id=attempt["id"],
+                max_bytes=64 * 1024 * 1024,
+                max_inodes=4096,
+            )
+        with self.assertRaises(NotFoundError):
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id="att_" + "f" * 32,
+                max_bytes=64 * 1024 * 1024,
+                max_inodes=4096,
+            )
+        reservation = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=attempt["id"],
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=4096,
+        )
+        with self.assertRaisesRegex(ConflictError, "different"):
+            self.database.reserve_worker_storage(
+                pool_name=pool["name"],
+                attempt_id=attempt["id"],
+                max_bytes=96 * 1024 * 1024,
+                max_inodes=4096,
+            )
+        with self.assertRaisesRegex(ValidationError, "evidence"):
+            self.database.activate_worker_storage(
+                reservation["id"], expected_version=1, evidence={}
+            )
+        active = self.database.activate_worker_storage(
+            reservation["id"],
+            expected_version=1,
+            evidence={"backend": "docker_tmpfs_v1"},
+        )
+        with self.assertRaisesRegex(ConflictError, "not reserved"):
+            self.database.activate_worker_storage(
+                reservation["id"],
+                expected_version=active["version"],
+                evidence={"backend": "docker_tmpfs_v1"},
+            )
+        with self.assertRaisesRegex(ValidationError, "reason"):
+            self.database.release_worker_storage(
+                reservation["id"],
+                expected_version=active["version"],
+                measured_bytes=0,
+                measured_inodes=0,
+                reason="guessed",
+            )
+        released = self.database.release_worker_storage(
+            reservation["id"],
+            expected_version=active["version"],
+            measured_bytes=0,
+            measured_inodes=0,
+            reason="failed",
+        )
+        with self.assertRaisesRegex(ConflictError, "not releasable"):
+            self.database.release_worker_storage(
+                reservation["id"],
+                expected_version=released["version"],
+                measured_bytes=0,
+                measured_inodes=0,
+                reason="failed",
+            )
+        for lookup in (
+            self.database.get_worker_storage_reservation,
+            self.database.list_worker_storage_events,
+            self.database.list_worker_storage_pool_events,
+        ):
+            with self.subTest(lookup=lookup.__name__), self.assertRaises(NotFoundError):
+                lookup("missing_" + "0" * 32)
+
+    def test_worker_storage_pool_capacity_bounds_are_exact(self) -> None:
+        minimum = self.database.create_worker_storage_pool(
+            "Minimum storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=16 * 1024 * 1024,
+            capacity_inodes=128,
+            created_by=self.user["id"],
+        )
+        maximum = self.database.create_worker_storage_pool(
+            "Maximum storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=MAX_POOL_BYTES,
+            capacity_inodes=MAX_POOL_INODES,
+            created_by=self.user["id"],
+        )
+        self.assertEqual(minimum["capacity_bytes"], 16 * 1024 * 1024)
+        self.assertEqual(minimum["capacity_inodes"], 128)
+        self.assertEqual(maximum["capacity_bytes"], MAX_POOL_BYTES)
+        self.assertEqual(maximum["capacity_inodes"], MAX_POOL_INODES)
+
+        invalid = (
+            ("Boolean bytes", True, 128),
+            ("Text bytes", "16777216", 128),
+            ("Low bytes", 16 * 1024 * 1024 - 1, 128),
+            ("High bytes", MAX_POOL_BYTES + 1, 128),
+            ("Boolean inodes", 16 * 1024 * 1024, True),
+            ("Text inodes", 16 * 1024 * 1024, "128"),
+            ("Low inodes", 16 * 1024 * 1024, 127),
+            ("High inodes", 16 * 1024 * 1024, MAX_POOL_INODES + 1),
+        )
+        for name, capacity_bytes, capacity_inodes in invalid:
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                self.database.create_worker_storage_pool(
+                    name,
+                    backend="docker_tmpfs_v1",
+                    capacity_bytes=capacity_bytes,
+                    capacity_inodes=capacity_inodes,
+                    created_by=self.user["id"],
+                )
+
+    def test_worker_storage_capacity_is_enforced_per_dimension(self) -> None:
+        def preparing_attempt(suffix: str) -> dict[str, object]:
+            run = self.create_additional_run(suffix)
+            return self.database.begin_run_attempt(
+                run["id"],
+                runtime_adapter="docker",
+                owner_id=OWNER_ID,
+                expected_run_version=1,
+            )
+
+        byte_pool = self.database.create_worker_storage_pool(
+            "Byte capacity",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=64 * 1024 * 1024,
+            capacity_inodes=4096,
+            created_by=self.user["id"],
+        )
+        self.database.reserve_worker_storage(
+            pool_name=byte_pool["name"],
+            attempt_id=preparing_attempt("7")["id"],
+            max_bytes=48 * 1024 * 1024,
+            max_inodes=128,
+        )
+        with self.assertRaisesRegex(ConflictError, "capacity"):
+            self.database.reserve_worker_storage(
+                pool_name=byte_pool["name"],
+                attempt_id=preparing_attempt("8")["id"],
+                max_bytes=32 * 1024 * 1024,
+                max_inodes=128,
+            )
+
+        inode_pool = self.database.create_worker_storage_pool(
+            "Inode capacity",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=128 * 1024 * 1024,
+            capacity_inodes=256,
+            created_by=self.user["id"],
+        )
+        self.database.reserve_worker_storage(
+            pool_name=inode_pool["name"],
+            attempt_id=preparing_attempt("9")["id"],
+            max_bytes=16 * 1024 * 1024,
+            max_inodes=200,
+        )
+        with self.assertRaisesRegex(ConflictError, "capacity"):
+            self.database.reserve_worker_storage(
+                pool_name=inode_pool["name"],
+                attempt_id=preparing_attempt("a")["id"],
+                max_bytes=16 * 1024 * 1024,
+                max_inodes=128,
+            )
+
+    def test_worker_storage_evidence_and_measurement_bounds_are_exact(self) -> None:
+        pool = self.database.create_worker_storage_pool(
+            "Measurement bounds",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=64 * 1024 * 1024,
+            capacity_inodes=4096,
+            created_by=self.user["id"],
+        )
+
+        def preparing_attempt(suffix: str) -> dict[str, object]:
+            run = self.create_additional_run(suffix)
+            return self.database.begin_run_attempt(
+                run["id"],
+                runtime_adapter="docker",
+                owner_id=OWNER_ID,
+                expected_run_version=1,
+            )
+
+        reservation = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=preparing_attempt("b")["id"],
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=4096,
+        )
+        empty_evidence = {"backend": "docker_tmpfs_v1", "padding": ""}
+        encoded_empty = json.dumps(
+            empty_evidence, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        evidence = {
+            **empty_evidence,
+            "padding": "x" * (MAX_ENFORCEMENT_EVIDENCE_BYTES - len(encoded_empty)),
+        }
+        self.assertEqual(
+            len(
+                json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            ),
+            MAX_ENFORCEMENT_EVIDENCE_BYTES,
+        )
+        active = self.database.activate_worker_storage(
+            reservation["id"], expected_version=1, evidence=evidence
+        )
+        self.assertEqual(active["enforcement"], evidence)
+
+        invalid_bytes = (True, "0", -1, 64 * 1024 * 1024 + 1)
+        for measured_bytes in invalid_bytes:
+            with (
+                self.subTest(measured_bytes=measured_bytes),
+                self.assertRaisesRegex(ConflictError, "measurement"),
+            ):
+                self.database.release_worker_storage(
+                    reservation["id"],
+                    expected_version=2,
+                    measured_bytes=measured_bytes,
+                    measured_inodes=0,
+                    reason="failed",
+                )
+        invalid_inodes = (True, "0", -1, 4097)
+        for measured_inodes in invalid_inodes:
+            with (
+                self.subTest(measured_inodes=measured_inodes),
+                self.assertRaisesRegex(ConflictError, "measurement"),
+            ):
+                self.database.release_worker_storage(
+                    reservation["id"],
+                    expected_version=2,
+                    measured_bytes=0,
+                    measured_inodes=measured_inodes,
+                    reason="failed",
+                )
+        released = self.database.release_worker_storage(
+            reservation["id"],
+            expected_version=2,
+            measured_bytes=64 * 1024 * 1024,
+            measured_inodes=4096,
+            reason="completed",
+        )
+        self.assertEqual(released["measured_bytes"], 64 * 1024 * 1024)
+        self.assertEqual(released["measured_inodes"], 4096)
+        self.assertEqual(
+            self.database.list_worker_storage_events(reservation["id"])[-1]["metadata"],
+            {
+                "measured_bytes": 64 * 1024 * 1024,
+                "measured_inodes": 4096,
+                "reason": "completed",
+            },
+        )
+
+        unactivated = self.database.reserve_worker_storage(
+            pool_name=pool["name"],
+            attempt_id=preparing_attempt("c")["id"],
+            max_bytes=16 * 1024 * 1024,
+            max_inodes=128,
+        )
+        oversized = {**evidence, "padding": evidence["padding"] + "x"}
+        with self.assertRaisesRegex(ValidationError, "too large"):
+            self.database.activate_worker_storage(
+                unactivated["id"], expected_version=1, evidence=oversized
+            )
+        for measured_bytes, measured_inodes in ((1, 0), (0, 1)):
+            with (
+                self.subTest(
+                    measured_bytes=measured_bytes, measured_inodes=measured_inodes
+                ),
+                self.assertRaisesRegex(ConflictError, "zero measurement"),
+            ):
+                self.database.release_worker_storage(
+                    unactivated["id"],
+                    expected_version=1,
+                    measured_bytes=measured_bytes,
+                    measured_inodes=measured_inodes,
+                    reason="failed",
+                )
+        released_unactivated = self.database.release_worker_storage(
+            unactivated["id"],
+            expected_version=1,
+            measured_bytes=0,
+            measured_inodes=0,
+            reason="cancelled",
+        )
+        self.assertIsNone(released_unactivated["enforcement"])
+        self.assertEqual(released_unactivated["release_reason"], "cancelled")
 
     @staticmethod
     def envelope(interaction_id: str, *, summary: str = "Waiting for input"):

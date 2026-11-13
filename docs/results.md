@@ -89,8 +89,9 @@ live workspace. A copy-on-write workspace is currently a host bind mount, and
 Docker cannot apply an aggregate size limit to that mount consistently across
 supported hosts. The executor therefore refuses to launch a worker with a
 writable workspace or gateway carrier unless a trusted embedding supplies a
-positive storage-admission decision. The CLI has no quota-backed admission
-provider yet. Its `--allow-unenforced-worker-storage` option is an explicit
+positive storage-admission decision. M19A.1 supplies the durable authority
+ledger described in [worker-storage.md](worker-storage.md), but no quota-backed
+transport yet. Its `--allow-unenforced-worker-storage` option is an explicit
 operator acceptance that a worker can consume more host bytes or inodes while
 it is running before capture rejects its output; the option does not enforce a
 limit. Deployments using that escape must place the workspace and gateway roots

@@ -340,6 +340,36 @@ def build_parser() -> argparse.ArgumentParser:
     user_add.add_argument("handle")
     user_add.add_argument("--display-name")
 
+    worker_storage = commands.add_parser(
+        "worker-storage", help="manage quota-backed worker storage"
+    )
+    worker_storage_commands = worker_storage.add_subparsers(
+        dest="worker_storage_command", required=True
+    )
+    storage_pool_add = worker_storage_commands.add_parser(
+        "pool-add", help="register one immutable enforcement pool"
+    )
+    storage_pool_add.add_argument("name")
+    storage_pool_add.add_argument(
+        "--backend", choices=("docker_tmpfs_v1",), required=True
+    )
+    storage_pool_add.add_argument("--capacity-bytes", type=int, required=True)
+    storage_pool_add.add_argument("--capacity-inodes", type=int, required=True)
+    storage_pool_add.add_argument("--created-by", required=True)
+    storage_pool_show = worker_storage_commands.add_parser(
+        "pool-show", help="show one storage pool and reservations"
+    )
+    storage_pool_show.add_argument("name")
+    worker_storage_commands.add_parser(
+        "pool-list", help="list registered worker storage pools"
+    )
+    storage_pool_revoke = worker_storage_commands.add_parser(
+        "pool-revoke", help="revoke one unused enforcement pool"
+    )
+    storage_pool_revoke.add_argument("name")
+    storage_pool_revoke.add_argument("--expected-version", type=int, required=True)
+    storage_pool_revoke.add_argument("--revoked-by", required=True)
+
     krab = commands.add_parser("krab", help="manage and query Krab connections")
     krab_commands = krab.add_subparsers(dest="krab_command", required=True)
     instance_add = krab_commands.add_parser("instance-add", help="add a Krab origin")
@@ -1718,6 +1748,25 @@ def _dispatch(
         )
     if args.command == "user" and args.user_command == "add":
         return control.create_user(args.handle, args.display_name)
+    if args.command == "worker-storage":
+        if args.worker_storage_command == "pool-add":
+            return control.create_worker_storage_pool(
+                args.name,
+                backend=args.backend,
+                capacity_bytes=args.capacity_bytes,
+                capacity_inodes=args.capacity_inodes,
+                created_by_handle=args.created_by,
+            )
+        if args.worker_storage_command == "pool-show":
+            return control.get_worker_storage_pool(args.name)
+        if args.worker_storage_command == "pool-list":
+            return control.list_worker_storage_pools()
+        if args.worker_storage_command == "pool-revoke":
+            return control.revoke_worker_storage_pool(
+                args.name,
+                expected_version=args.expected_version,
+                revoked_by_handle=args.revoked_by,
+            )
     if args.command == "krab":
         if args.krab_command == "instance-add":
             return control.add_krab_instance(

@@ -30,6 +30,7 @@ from magic_glass_box.domain import (
 from magic_glass_box.krab import KrabIdentity
 from magic_glass_box.storage.schema import (
     SCHEMA_V53,
+    SCHEMA_V54,
     WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA,
 )
 
@@ -228,6 +229,40 @@ class DatabaseTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_schema_54_migration_adds_worker_storage_authority_tables(self) -> None:
+        path = Path(self.temporary.name) / "schema-54.db"
+        connection = sqlite3.connect(path)
+        try:
+            Database._execute_statements(connection, SCHEMA_V54)
+            connection.execute(
+                "INSERT INTO users "
+                "(id, handle, display_name, active, created_at, updated_at) "
+                "VALUES (?, 'storage-owner', 'Storage Owner', 1, ?, ?)",
+                (
+                    "boxu_" + "5" * 32,
+                    "2026-11-13T12:00:00+00:00",
+                    "2026-11-13T12:00:00+00:00",
+                ),
+            )
+            connection.execute("PRAGMA user_version = 54")
+            connection.commit()
+        finally:
+            connection.close()
+        os.chmod(path, 0o600)
+
+        migrated = Database(path)
+        self.assertEqual(migrated.initialize()["schema_version"], SCHEMA_VERSION)
+        pool = migrated.create_worker_storage_pool(
+            "Migrated storage",
+            backend="docker_tmpfs_v1",
+            capacity_bytes=64 * 1024 * 1024,
+            capacity_inodes=4096,
+            created_by="boxu_" + "5" * 32,
+        )
+        self.assertEqual(pool["state"], "active")
+        self.assertEqual(pool["reserved_bytes"], 0)
+        self.assertEqual(pool["reserved_inodes"], 0)
 
     def test_database_directory_error_does_not_misidentify_a_symlink(self) -> None:
         directory = Path(self.temporary.name) / "not-a-database"

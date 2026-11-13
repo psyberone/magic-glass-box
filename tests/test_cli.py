@@ -93,6 +93,23 @@ class FakeControlPlane:
     def create_user(self, handle: str, display_name: str | None) -> dict[str, object]:
         return self._called("user.add", handle=handle, display_name=display_name)
 
+    def create_worker_storage_pool(
+        self, name: str, **kwargs: object
+    ) -> dict[str, object]:
+        return self._called("worker-storage.pool-add", name=name, **kwargs)
+
+    def get_worker_storage_pool(self, name: str) -> dict[str, object]:
+        return self._called("worker-storage.pool-show", name=name)
+
+    def list_worker_storage_pools(self) -> list[dict[str, object]]:
+        self.calls.append(("worker-storage.pool-list", {}))
+        return []
+
+    def revoke_worker_storage_pool(
+        self, name: str, **kwargs: object
+    ) -> dict[str, object]:
+        return self._called("worker-storage.pool-revoke", name=name, **kwargs)
+
     def add_krab_instance(
         self, name: str, url: str, *, schema_contract: int
     ) -> dict[str, object]:
@@ -690,6 +707,7 @@ class CLITests(unittest.TestCase):
                     ("backup", "create and restore coherent state backups"),
                     ("control-room", "inspect redacted operational state"),
                     ("user", "manage local users"),
+                    ("worker-storage", "manage quota-backed worker storage"),
                     ("krab", "manage and query Krab connections"),
                     ("project", "manage project context"),
                     ("profile", "manage agent profiles"),
@@ -738,6 +756,16 @@ class CLITests(unittest.TestCase):
                 "user_command",
                 True,
                 (("add", "add a local user"),),
+            ),
+            ("worker-storage",): (
+                "worker_storage_command",
+                True,
+                (
+                    ("pool-add", "register one immutable enforcement pool"),
+                    ("pool-show", "show one storage pool and reservations"),
+                    ("pool-list", "list registered worker storage pools"),
+                    ("pool-revoke", "revoke one unused enforcement pool"),
+                ),
             ),
             ("control-room",): (
                 "control_room_command",
@@ -1230,6 +1258,16 @@ class CLITests(unittest.TestCase):
             required_options,
             {
                 ("krab", "instance-add"): ("--url",),
+                ("worker-storage", "pool-add"): (
+                    "--backend",
+                    "--capacity-bytes",
+                    "--capacity-inodes",
+                    "--created-by",
+                ),
+                ("worker-storage", "pool-revoke"): (
+                    "--expected-version",
+                    "--revoked-by",
+                ),
                 ("krab", "instance-contract"): (
                     "--schema-contract",
                     "--expected-version",
@@ -1627,6 +1665,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(
             choices,
             {
+                (("worker-storage", "pool-add"), "backend"): ("docker_tmpfs_v1",),
                 (("krab", "instance-add"), "schema_contract"): (7, 8),
                 (("krab", "instance-contract"), "schema_contract"): (7, 8),
                 (("krab", "claims"), "kind"): ("issue", "pull_request"),
@@ -1840,6 +1879,54 @@ class CLITests(unittest.TestCase):
             ...,
         ] = (
             ("status", ["status"], ("status", {}), {"operation": "status"}),
+            (
+                "worker-storage.pool-add",
+                [
+                    "worker-storage",
+                    "pool-add",
+                    "local-tmpfs",
+                    "--backend",
+                    "docker_tmpfs_v1",
+                    "--capacity-bytes",
+                    str(512 * 1024 * 1024),
+                    "--capacity-inodes",
+                    "32768",
+                    "--created-by",
+                    "operator",
+                ],
+                (
+                    "worker-storage.pool-add",
+                    {
+                        "name": "local-tmpfs",
+                        "backend": "docker_tmpfs_v1",
+                        "capacity_bytes": 512 * 1024 * 1024,
+                        "capacity_inodes": 32768,
+                        "created_by_handle": "operator",
+                    },
+                ),
+                {"operation": "worker-storage.pool-add"},
+            ),
+            (
+                "worker-storage.pool-revoke",
+                [
+                    "worker-storage",
+                    "pool-revoke",
+                    "local-tmpfs",
+                    "--expected-version",
+                    "1",
+                    "--revoked-by",
+                    "operator",
+                ],
+                (
+                    "worker-storage.pool-revoke",
+                    {
+                        "name": "local-tmpfs",
+                        "expected_version": 1,
+                        "revoked_by_handle": "operator",
+                    },
+                ),
+                {"operation": "worker-storage.pool-revoke"},
+            ),
             (
                 "control-room.show",
                 [
@@ -2856,6 +2943,7 @@ class CLITests(unittest.TestCase):
                 "backup": "create and restore coherent state backups",
                 "control-room": "inspect redacted operational state",
                 "user": "manage local users",
+                "worker-storage": "manage quota-backed worker storage",
                 "krab": "manage and query Krab connections",
                 "project": "manage project context",
                 "profile": "manage agent profiles",
@@ -2891,6 +2979,12 @@ class CLITests(unittest.TestCase):
                 "serve": "serve the interactive loopback control room",
             },
             "user": {"add": "add a local user"},
+            "worker-storage": {
+                "pool-add": "register one immutable enforcement pool",
+                "pool-show": "show one storage pool and reservations",
+                "pool-list": "list registered worker storage pools",
+                "pool-revoke": "revoke one unused enforcement pool",
+            },
             "krab": {
                 "instance-add": "add a Krab origin",
                 "instance-contract": "select a Krab wire contract",
@@ -5871,6 +5965,66 @@ class CLITests(unittest.TestCase):
         )
         self.assertEqual((status, error), (0, ""))
         self.assertEqual(revoked["state"], "revoked")
+
+    def test_worker_storage_commands_manage_bounded_pool_authority(self) -> None:
+        self.assertEqual(self.invoke("init")[0], 0)
+        self.assertEqual(
+            self.invoke("user", "add", "operator", "--display-name", "Operator")[0],
+            0,
+        )
+
+        status, pool, error = self.invoke(
+            "worker-storage",
+            "pool-add",
+            "local-tmpfs",
+            "--backend",
+            "docker_tmpfs_v1",
+            "--capacity-bytes",
+            str(512 * 1024 * 1024),
+            "--capacity-inodes",
+            "32768",
+            "--created-by",
+            "operator",
+        )
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(pool["state"], "active")
+        self.assertEqual(pool["reserved_bytes"], 0)
+
+        status, shown, error = self.invoke("worker-storage", "pool-show", "local-tmpfs")
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(shown, pool)
+        status, pools, error = self.invoke("worker-storage", "pool-list")
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual([item["name"] for item in pools], ["local-tmpfs"])
+
+        status, revoked, error = self.invoke(
+            "worker-storage",
+            "pool-revoke",
+            "local-tmpfs",
+            "--expected-version",
+            "1",
+            "--revoked-by",
+            "operator",
+        )
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(revoked["state"], "revoked")
+        self.assertEqual(revoked["version"], 2)
+
+        status, _result, error = self.invoke(
+            "worker-storage",
+            "pool-add",
+            "too-small",
+            "--backend",
+            "docker_tmpfs_v1",
+            "--capacity-bytes",
+            "1024",
+            "--capacity-inodes",
+            "1",
+            "--created-by",
+            "operator",
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("capacity_bytes", error)
 
     def test_service_sidecar_commands_manage_durable_operations(self) -> None:
         repository = Path(__file__).resolve().parents[1]
