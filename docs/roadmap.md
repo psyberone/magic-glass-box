@@ -3277,6 +3277,69 @@ remains a quarantined horizon concept after the ordinary control plane,
 execution substrate, shared-project dogfood, and review templates have proved
 themselves.
 
+## Cross-project track: Imitation Krab 0.7.0 consumer integration
+
+**Status: active consumer work; IK contract handed off at `origin/0.7.0`
+commit `1291ada` on 2026-11-13; IK deployment deliberately held**
+
+This is a parallel compatibility track, not a new MGB milestone and not a
+reason to compress M19-M24. Imitation Krab owns the transport contract in its
+`docs/krab-0.7.0-roadmap.md` and published schemas. MGB owns response-acceptance
+policy. A concrete incompatibility is returned to the IK developer with the
+exact request, response, schema, and failed consumer assumption; MGB does not
+silently reinterpret the field or move orchestration policy into Krab.
+
+The accepted 0.7.0 surface contains two bounded additions:
+
+- schema 8 adds immutable, server-attested `in_reply_to_item_id` metadata to
+  item creation, participant item detail, private session queues, and private
+  project inboxes; project activity remains unchanged; and
+- issue and pull-request queues accept one exact, case-sensitive match on the
+  opaque stored external ID. Missing matches return a successful empty page.
+  MGB adds no fuzzy matching, suffix matching, forge parsing, or remote lookup.
+
+MGB already accepts omitted legacy reply metadata, preserves field presence on
+session-item responses, can send the optional request field through its typed
+client, and rejects a present null or wrong response binding while retaining
+project, session, route, state, version, and ordering checks. Consumer work must
+close the remaining gaps:
+
+- preserve absent versus explicit-null reply metadata on private inbox events;
+- expose reply creation through the coordinator surface without giving workers
+  a raw Krab client;
+- expose and validate the exact external-ID queue filter with project and kind
+  isolation; and
+- record an explicit operator-selected schema contract for each Krab instance,
+  defaulting existing registrations to schema 7. MGB never guesses capabilities
+  from a server version string and never silently falls back after schema 8 is
+  selected.
+
+The compatibility matrix is:
+
+| MGB contract | Krab server | Required behavior |
+| --- | --- | --- |
+| schema 7 | 0.6.6 | Accept omitted reply metadata; do not send the new field or exact-ID query. |
+| schema 7 compatibility | 0.7.0 before activation | Accept and preserve required nullable metadata; reject any present wrong response link; keep 0.7-only writes disabled. |
+| schema 8 active | 0.7.0 | Require reply metadata on private item/inbox shapes, send the exact request-item link for responses, and permit exact external-ID queries. |
+| schema 8 active | 0.6.x | Refuse the incompatible contract visibly; never downgrade or retry without the field. |
+
+Implementation proceeds RED-first in three checkpoints: tolerant-reader and
+typed-query preparation, deterministic cross-project fixtures and live checks
+against both 0.6.6 and `1291ada`, then explicit schema-8 activation after the
+coordinated deployment decision. MGB does not require the link before that
+activation. Tests cover legacy omission, explicit null, exact round-trip,
+correct-link acceptance, missing/wrong-link rejection, retained route and state
+checks, exact match and no-match behavior, project/kind isolation, replay,
+malformed values, and bounded responses. The ordinary 85% branch-aware coverage
+and 80% meaningful mutation-kill floors apply.
+
+**Exit proof:** the MGB and IK developers accept one affected-surface list,
+compatibility matrix, and decision log; the schema-7 path still passes; IK's
+published schema-8 fixtures pass without consumer reinterpretation; both live
+server versions demonstrate their declared row of the matrix; schema-8
+activation is explicit and auditable; and MGB selects the pinned contract
+without guessing from a server version string.
+
 ## Milestone 19: enforced execution substrate
 
 **Status: planned in two bounded checkpoints after M18 exits**
