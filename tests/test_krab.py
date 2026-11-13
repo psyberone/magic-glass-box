@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -1295,6 +1296,21 @@ class KrabClientTests(unittest.TestCase):
                 "box-project",
                 kind="issue",
                 external_id="Owner/repository#42",
+            )
+
+    def test_work_claim_queue_rejects_multiple_exact_external_id_matches(self) -> None:
+        payload = work_claim_response()
+        second = copy.deepcopy(payload["claims"][0])
+        second["trusted_metadata"]["claim_id"] = "clm_" + "7" * 32
+        payload["claims"].append(second)
+        payload["trusted_metadata"]["count"] = 2
+        client, _ = client_for(FakeResponse(200, payload))
+
+        with self.assertRaisesRegex(KrabError, "more than one exact external ID"):
+            client.work_claims(
+                "box-project",
+                kind="issue",
+                external_id="owner/repository#42",
             )
 
     def test_work_claim_queue_supports_pull_requests_and_unassigned_work(self) -> None:

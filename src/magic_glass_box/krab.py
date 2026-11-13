@@ -1326,10 +1326,13 @@ class KrabClient:
         if count != len(entries):
             raise KrabError("work-claim count does not match the response")
         claims = tuple(self._work_claim(entry, key, kind) for entry in entries)
-        if external_id is not None and any(
-            claim.external_id != external_id for claim in claims
-        ):
-            raise KrabError("work-claim response does not match external ID filter")
+        if external_id is not None:
+            if len(claims) > 1:
+                raise KrabError(
+                    "work-claim response has more than one exact external ID match"
+                )
+            if any(claim.external_id != external_id for claim in claims):
+                raise KrabError("work-claim response does not match external ID filter")
         if len({claim.claim_id for claim in claims}) != len(claims):
             raise KrabError("work-claim response contains duplicate claims")
         return WorkClaimPage(project_key=key, kind=kind, claims=claims)
