@@ -3279,9 +3279,9 @@ themselves.
 
 ## Cross-project track: Imitation Krab 0.7.0 consumer integration
 
-**Status: checkpoint 1 complete after bounded IK contract review; checkpoint 2
-proof harness passes provisionally at planning commit `1291ada` and awaits the
-exact 0.7.0 release-candidate rerun; IK deployment remains deliberately held**
+**Status: checkpoints 1 and 2 complete after bounded IK contract review; exact
+0.7.0 candidate `6a8212e` passes the cross-version proof; schema-8 activation
+and IK deployment remain deliberately held**
 
 This is a parallel compatibility track, not a new MGB milestone and not a
 reason to compress M19-M24. Imitation Krab owns the transport contract in its
@@ -3327,13 +3327,15 @@ The compatibility matrix is:
 Implementation proceeds RED-first in three checkpoints: tolerant-reader and
 typed-query preparation, deterministic cross-project fixtures and live checks
 against both exact 0.6.6 and final 0.7.0 release-candidate commits, then explicit
-schema-8 activation after the coordinated deployment decision. Planning commit
-`1291ada` is a fixture baseline, not the activation target. MGB does not require
-the link before that activation. Tests cover legacy omission, explicit null,
-exact round-trip, correct-link acceptance, missing/wrong-link rejection,
-retained route and state checks, exact match and no-match behavior, project/kind
-isolation, replay, malformed values, and bounded responses. The ordinary 85%
-branch-aware coverage and 80% meaningful mutation-kill floors apply.
+schema-8 activation after the coordinated deployment decision. Stable branch
+`0.6.6` and candidate branch `0.7.0` are the only compatibility authorities;
+IK `main` is an unstable integration branch and is not a deployment source or
+MGB compatibility target. MGB does not require the link before activation.
+Tests cover legacy omission, explicit null, exact round-trip, correct-link
+acceptance, missing/wrong-link rejection, retained route and state checks,
+exact match and no-match behavior, project/kind isolation, replay, malformed
+values, and bounded responses. The ordinary 85% branch-aware coverage and 80%
+meaningful mutation-kill floors apply.
 
 Checkpoint 1 completed on 2026-11-13 without activating schema 8. The typed
 client now preserves omission versus explicit null on private inbox reply
@@ -3356,18 +3358,19 @@ bound are killed, and the complete `work_claims` function scores 123 of 143
 (86.01%); remaining survivors are diagnostic changes or guards unreachable
 behind the HTTP response ceiling.
 
-Checkpoint 2 now has a deterministic cross-project harness. Its tests
-materialize clean local IK worktrees at exact 0.6.6 commit `9557e79` and planning
-commit `1291ada`, require an explicit schema 7 or 8 selection, verify the exact
-source commit and published private-item schema, and refuse mismatched contracts
-without fallback. Both rows pass live ephemeral HTTP proofs. The schema-8 row
-proves required-null request metadata, exact reply round-trip and replay,
-private-inbox preservation, project-activity non-disclosure, missing/wrong-link
-rejection, and exact/no-match/project/kind claim isolation. This is provisional:
-checkpoint 2 remains open until the same proof passes against the exact final
-0.7.0 release-candidate commit after IK folds current main into its release
-branch. The current serial quality gate passes 1,767 tests at 87% aggregate
-branch-aware coverage with clean Ruff format and lint checks.
+Checkpoint 2 has a deterministic cross-project harness. Its tests materialize
+clean local IK worktrees at exact stable 0.6.6 commit `9557e79` and exact 0.7.0
+candidate `6a8212e`, require an explicit schema 7 or 8 selection, verify the
+exact source commit and published private-item schema, and refuse mismatched
+contracts without fallback. Candidate `6a8212e` has first parent `1291ada` and
+stable parent `9557e79`; GitHub and GitLab publish the same candidate head. Both
+matrix rows pass live ephemeral HTTP proofs. The schema-8 row proves
+required-null request metadata, exact reply round-trip and replay, private-inbox
+preservation, project-activity non-disclosure, missing/wrong-link rejection,
+and exact/no-match/project/kind claim isolation. No contract mismatch was found,
+and neither the proof nor this checkpoint activates or deploys schema 8. The
+serial quality gate passes 1,767 tests at 87% aggregate branch-aware coverage
+with clean Ruff format and lint checks.
 
 **Exit proof:** the MGB and IK developers accept one affected-surface list,
 compatibility matrix, and decision log; the schema-7 path still passes; IK's

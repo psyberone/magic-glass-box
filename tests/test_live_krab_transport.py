@@ -17,7 +17,7 @@ from scripts.check_live_krab_transport import main
 
 class LiveKrabTransportProofTests(unittest.TestCase):
     LEGACY_COMMIT = "9557e79335dba961d88295c36121ac0a3308df2b"
-    PLANNING_COMMIT = "1291adaa576304c1cf6844ef7d10ea1afaff06c9"
+    CANDIDATE_COMMIT = "6a8212e05ece17c5abfaf6f2f9c8f5ad918ee755"
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -54,7 +54,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
             raise RuntimeError("could not clone the Krab compatibility fixture")
         for name, commit in (
             ("legacy", cls.LEGACY_COMMIT),
-            ("planning", cls.PLANNING_COMMIT),
+            ("candidate", cls.CANDIDATE_COMMIT),
         ):
             checkout = subprocess.run(  # noqa: S603 - fixed local Git fixture argv
                 [
@@ -77,7 +77,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
                 cls.fixture_root.cleanup()
                 raise RuntimeError(f"could not materialize the Krab {name} fixture")
         cls.legacy_source = root / "legacy" / "src"
-        cls.planning_source = root / "planning" / "src"
+        cls.candidate_source = root / "candidate" / "src"
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -132,7 +132,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
         self.assertEqual(evidence["interaction_state"], "answered")
         self.assertEqual(evidence["run_state"], "queued")
 
-    def test_schema_8_planning_fixture_proves_compatibility(self) -> None:
+    def test_schema_8_candidate_fixture_proves_compatibility(self) -> None:
         repository = Path(__file__).resolve().parents[1]
         environment = os.environ.copy()
         environment["PYTHONPATH"] = str(repository / "src")
@@ -141,11 +141,11 @@ class LiveKrabTransportProofTests(unittest.TestCase):
                 sys.executable,
                 str(repository / "scripts" / "check_live_krab_transport.py"),
                 "--krab-source",
-                str(self.planning_source),
+                str(self.candidate_source),
                 "--krab-schema",
                 "8",
                 "--expected-source-commit",
-                self.PLANNING_COMMIT,
+                self.CANDIDATE_COMMIT,
             ],
             cwd=repository,
             env=environment,
@@ -158,7 +158,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         evidence = json.loads(completed.stdout)
         self.assertEqual(evidence["krab_schema_contract"], 8)
-        self.assertEqual(evidence["krab_source_commit"], self.PLANNING_COMMIT)
+        self.assertEqual(evidence["krab_source_commit"], self.CANDIDATE_COMMIT)
         self.assertEqual(
             evidence["published_reply_schema"], "required_nullable_private_only"
         )
