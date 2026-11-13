@@ -63,7 +63,11 @@ configuration directory. `scripts/reference_inference_connector.py` is a
 protocol-v1 proof/reference implementation for API-key-backed adapters, not a
 built-in credential service or an automatically managed daemon. It rejects v2
 before provider dispatch because the generic adapter does not normalize vendor
-usage. The built-in OpenAI connector and deterministic fake implement v2.
+usage. Its OpenAI route is stateless: `store` must be explicitly false, and
+provider conversation selectors, previous-response selectors, and input item
+references are rejected before HTTPS so one run cannot hydrate account-level
+history created by another. The built-in OpenAI connector and deterministic
+fake implement v2.
 
 Its private configuration is intentionally distinct from the public
 registration document. It binds the assigned connector identity and deployment
@@ -362,9 +366,12 @@ the strict framed v1 and v2 invocation contracts; it does not expose OAuth,
 arbitrary URLs, raw HTTP, or a provider CLI over that socket. V2 completed
 Responses streams must contain structurally valid usage. The connector reduces
 that provider object to the four normalized counters and fails closed if usage
-is absent or exceeds the pinned output bound. Provider-reported input overhead
-and monetary reservation overruns remain successful, honestly accounted paid
-work rather than becoming discarded ambiguous responses.
+is absent or structurally invalid.
+Provider-reported output-token overruns remain successful. They are retained
+with input overhead and reservation overruns as honestly accounted paid work.
+They do not become discarded ambiguous responses. The pinned output bound
+remains enforced on the request sent to the provider; a completed provider
+report is accounting evidence, not a second authorization decision.
 
 A 2xx stream is successful only when it contains exactly one structurally
 consistent `response.completed` terminal. A well-formed `response.failed` or

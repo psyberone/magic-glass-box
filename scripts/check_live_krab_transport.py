@@ -218,7 +218,6 @@ def main() -> int:
                 title="Live approval response",
                 body=response_body,
                 idempotency_key="mgb.live.response:0001",
-                in_reply_to_item_id=interaction["request_item_id"],
             )
             cli_stdout = io.StringIO()
             with redirect_stdout(cli_stdout):
@@ -300,6 +299,7 @@ def main() -> int:
                         "run_state": accepted.run_state,
                         "idempotency_replay": "same_item",
                         "reminder_idempotency_replay": "same_event",
+                        "reply_binding": "legacy_absent",
                         "private_content_persisted_by_mgb": False,
                         "control_room_role": "coordinator",
                         "control_room_claim_id": claim["claim_id"],

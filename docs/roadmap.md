@@ -3193,6 +3193,29 @@ networkless runtime-image inspection found all 80 packaged schema documents,
 including `handoff-v1.schema.json`. No live provider call was made, and the
 frozen R20 proof directory was not changed.
 
+The fifth R20 pre-live remediation wave closes five review entries across three
+underlying gaps. API-key OpenAI Responses requests are now stateless by
+contract: they must set `store` to false and cannot supply a conversation,
+previous-response, or item-reference history selector; every denial occurs
+before network dispatch. The inference documentation now states the implemented
+output-token contract honestly: request bounds are enforced before dispatch,
+while a provider-completed overrun remains a successful, fully accounted result
+rather than being relabeled as malformed usage. Git fixture helpers in both
+candidate and workflow-director tests now carry explicit 30-second subprocess
+timeouts. Mutmut's isolated checkout also copies the documentation and
+Docker-ignore inputs exercised by the quality gate.
+
+RED-first happy and denial tests cover all five forbidden provider-history
+shapes, the finite Git timeouts, and the corrected machine-facing contract. A
+fresh-association mutation check over the changed provider guard killed 14/15
+focused mutants (93.33%); the sole survivor only decorates the denial message
+and cannot permit dispatch. The exact checkpoint passes Ruff plus all 1,759
+tests at 87% aggregate branch-aware coverage. Its optional live Krab transport
+proof also passes against the declared 0.6.6 compatibility surface and records
+that the legacy response carries no reply binding; deterministic tests continue
+to enforce exact trusted binding whenever schema-v8 metadata is present. No live
+provider call was made.
+
 R9's acceptance tests include non-owner, succeeded-predecessor, stale and
 foreign predecessor, successor-before-ruling, second-continue, exhausted retry
 ceiling, expired execution, inactive execution, open-ruling admission, typed

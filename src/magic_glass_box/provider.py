@@ -403,6 +403,7 @@ class BufferedHTTPProviderAdapter:
         "openai-responses": frozenset({"openai-beta", "x-codex-beta-features"}),
         "anthropic-messages": frozenset({"anthropic-beta", "anthropic-version"}),
     }
+    OPENAI_HISTORY_FIELDS = frozenset({"conversation", "previous_response_id"})
 
     def __init__(
         self,
@@ -439,6 +440,17 @@ class BufferedHTTPProviderAdapter:
             raise ProviderError("provider protocol body cannot select a model")
         if provider_body.get("stream") is not True:
             raise ProviderError("provider protocol request must use streaming")
+        if self.protocol == "openai-responses":
+            if provider_body.get("store") is not False:
+                raise ProviderError("provider storage must be disabled")
+            if self.OPENAI_HISTORY_FIELDS.intersection(provider_body):
+                raise ProviderError("provider history selectors are unavailable")
+            provider_input = provider_body.get("input")
+            if isinstance(provider_input, list) and any(
+                isinstance(item, dict) and item.get("type") == "item_reference"
+                for item in provider_input
+            ):
+                raise ProviderError("provider history references are unavailable")
         raw_headers = request["headers"]
         if not isinstance(raw_headers, dict) or len(raw_headers) > len(
             self.HEADERS[self.protocol]

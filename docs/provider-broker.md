@@ -67,7 +67,8 @@ The reference library supplies three finite adapters:
 
 - `json_http` sends one bounded JSON object and accepts one bounded JSON object;
 - `openai_responses` accepts a model-free Responses request, requires
-  streaming, and buffers one bounded SSE response; and
+  streaming and explicit `store: false`, rejects account-level history
+  selectors and item references, and buffers one bounded SSE response; and
 - `anthropic_messages` does the same for the Anthropic Messages dialect.
 
 Vendor requests may carry only the small feature-negotiation allowlist needed

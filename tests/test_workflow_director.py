@@ -99,6 +99,8 @@ from tests.test_jira_provider import (
     sidecar_spec as jira_sidecar_spec,
 )
 
+GIT_FIXTURE_TIMEOUT_SECONDS = 30
+
 
 def git(binary: Path, *arguments: str, cwd: Path) -> str:
     completed = subprocess.run(  # noqa: S603 - test-controlled Git executable
@@ -107,8 +109,22 @@ def git(binary: Path, *arguments: str, cwd: Path) -> str:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
+        timeout=GIT_FIXTURE_TIMEOUT_SECONDS,
     )
     return completed.stdout.decode("utf-8", "strict").strip()
+
+
+class GitFixtureHelperTests(unittest.TestCase):
+    def test_git_process_has_a_finite_timeout(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, stdout=b"")
+        with mock.patch.object(subprocess, "run", return_value=completed) as run:
+            git(Path("/test/git"), "status", cwd=Path("/test/repository"))
+
+        timeout = run.call_args.kwargs["timeout"]
+        self.assertIsInstance(timeout, (int, float))
+        self.assertNotIsInstance(timeout, bool)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 120)
 
 
 def gate_round_cause(

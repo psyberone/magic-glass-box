@@ -41,6 +41,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
         evidence = json.loads(stdout.getvalue())
         self.assertEqual(evidence["idempotency_replay"], "same_item")
         self.assertEqual(evidence["reminder_idempotency_replay"], "same_event")
+        self.assertEqual(evidence["reply_binding"], "legacy_absent")
         self.assertFalse(evidence["private_content_persisted_by_mgb"])
         self.assertEqual(evidence["control_room_role"], "coordinator")
         self.assertEqual(evidence["answer_surface"], "cli")

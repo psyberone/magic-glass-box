@@ -20,6 +20,7 @@ PANOPTICON = ROOT / "panopticon.yml"
 DEVELOPMENT_LOCK = ROOT / "requirements-development.lock"
 RUNTIME_DOCKERFILE = ROOT / "docker" / "runtime-proof.Dockerfile"
 DOCKERIGNORE = ROOT / ".dockerignore"
+INFERENCE_CONNECTORS = ROOT / "docs" / "inference-connectors.md"
 
 
 class MutationScoreGateTests(unittest.TestCase):
@@ -150,6 +151,9 @@ class MutationScoreGateTests(unittest.TestCase):
             patterns,
             [r"^\s*(?:field|subject|help|description|prog)\s*="],
         )
+        copied = configuration["tool"]["mutmut"]["also_copy"]
+        self.assertIn(".dockerignore", copied)
+        self.assertIn("docs/", copied)
 
     def test_package_license_uses_spdx_with_a_supported_build_toolchain(self) -> None:
         configuration = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
@@ -204,6 +208,16 @@ class MutationScoreGateTests(unittest.TestCase):
         self.assertIn("COPY schemas ./schemas", dockerfile)
         self.assertIn("!schemas/", dockerignore.splitlines())
         self.assertIn("!schemas/*.json", dockerignore.splitlines())
+
+    def test_inference_guide_retains_completed_output_overrun_accounting(self) -> None:
+        guide = INFERENCE_CONNECTORS.read_text(encoding="utf-8")
+
+        self.assertNotIn("usage is absent or exceeds the pinned output bound", guide)
+        self.assertIn(
+            "Provider-reported output-token overruns remain successful",
+            guide,
+        )
+        self.assertIn("honestly accounted paid work", guide)
 
 
 if __name__ == "__main__":

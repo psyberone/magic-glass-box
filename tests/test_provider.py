@@ -481,7 +481,7 @@ class BufferedHTTPProviderAdapterTests(unittest.TestCase):
             "private-key",
             {
                 "protocol": "openai-responses",
-                "body": {"stream": True, "input": "hello"},
+                "body": {"stream": True, "store": False, "input": "hello"},
                 "headers": {"x-codex-beta-features": "feature-one"},
             },
         )
@@ -501,6 +501,63 @@ class BufferedHTTPProviderAdapterTests(unittest.TestCase):
                 "protocol": "openai-responses",
             },
         )
+
+    def test_openai_requests_cannot_use_provider_stored_history(self) -> None:
+        adapter, connection = self.adapter(
+            "openai-responses",
+            FakeResponse(
+                body=b'data: {"type":"response.completed"}\n\n',
+                content_type="text/event-stream",
+            ),
+        )
+        spec = policy(adapter="openai_responses", request_bytes=2 * 1024 * 1024)
+        cases = (
+            ({"stream": True, "input": "hello"}, "storage"),
+            ({"stream": True, "store": True, "input": "hello"}, "storage"),
+            (
+                {
+                    "stream": True,
+                    "store": False,
+                    "input": "hello",
+                    "previous_response_id": "resp_other_run",
+                },
+                "history",
+            ),
+            (
+                {
+                    "stream": True,
+                    "store": False,
+                    "input": "hello",
+                    "conversation": "conv_other_run",
+                },
+                "history",
+            ),
+            (
+                {
+                    "stream": True,
+                    "store": False,
+                    "input": [{"type": "item_reference", "id": "item_other_run"}],
+                },
+                "history",
+            ),
+        )
+
+        for body, message in cases:
+            with (
+                self.subTest(body=body),
+                self.assertRaisesRegex(ProviderError, message),
+            ):
+                adapter.invoke(
+                    spec,
+                    "secret",
+                    {
+                        "protocol": "openai-responses",
+                        "body": body,
+                        "headers": {},
+                    },
+                )
+
+        self.assertEqual(connection.requests, [])
 
     def test_protocol_shape_and_response_encoding_fail_closed(self) -> None:
         adapter, _ = self.adapter(
