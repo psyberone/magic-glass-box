@@ -3279,9 +3279,9 @@ themselves.
 
 ## Cross-project track: Imitation Krab 0.7.0 consumer integration
 
-**Status: checkpoint 1 complete locally; IK contract handed off at
-`origin/0.7.0` commit `1291ada` on 2026-11-13; cross-version fixture work is
-next and IK deployment remains deliberately held**
+**Status: checkpoint 1 complete after bounded IK contract review; checkpoint 2
+proof harness passes provisionally at planning commit `1291ada` and awaits the
+exact 0.7.0 release-candidate rerun; IK deployment remains deliberately held**
 
 This is a parallel compatibility track, not a new MGB milestone and not a
 reason to compress M19-M24. Imitation Krab owns the transport contract in its
@@ -3326,13 +3326,14 @@ The compatibility matrix is:
 
 Implementation proceeds RED-first in three checkpoints: tolerant-reader and
 typed-query preparation, deterministic cross-project fixtures and live checks
-against both 0.6.6 and `1291ada`, then explicit schema-8 activation after the
-coordinated deployment decision. MGB does not require the link before that
-activation. Tests cover legacy omission, explicit null, exact round-trip,
-correct-link acceptance, missing/wrong-link rejection, retained route and state
-checks, exact match and no-match behavior, project/kind isolation, replay,
-malformed values, and bounded responses. The ordinary 85% branch-aware coverage
-and 80% meaningful mutation-kill floors apply.
+against both exact 0.6.6 and final 0.7.0 release-candidate commits, then explicit
+schema-8 activation after the coordinated deployment decision. Planning commit
+`1291ada` is a fixture baseline, not the activation target. MGB does not require
+the link before that activation. Tests cover legacy omission, explicit null,
+exact round-trip, correct-link acceptance, missing/wrong-link rejection,
+retained route and state checks, exact match and no-match behavior, project/kind
+isolation, replay, malformed values, and bounded responses. The ordinary 85%
+branch-aware coverage and 80% meaningful mutation-kill floors apply.
 
 Checkpoint 1 completed on 2026-11-13 without activating schema 8. The typed
 client now preserves omission versus explicit null on private inbox reply
@@ -3345,6 +3346,28 @@ focused mutation run killed 178 of 199 affected mutants (89.45%); the surviving
 mutants change diagnostics or guards unreachable behind the existing 1 MiB
 HTTP response ceiling. Per-instance contract selection and every schema-8 write
 remain disabled pending the next checkpoints.
+
+The IK contract review of exact MGB commit `a277ac9` found one bounded consumer
+omission: an exact external-ID query still accepted two distinct claims carrying
+the same matching ID even though IK guarantees zero or one result. RED-first
+commit `81922b8` now rejects that response only for filtered reads; unfiltered
+queues retain their normal cardinality. All semantic mutants around the new
+bound are killed, and the complete `work_claims` function scores 123 of 143
+(86.01%); remaining survivors are diagnostic changes or guards unreachable
+behind the HTTP response ceiling.
+
+Checkpoint 2 now has a deterministic cross-project harness. Its tests
+materialize clean local IK worktrees at exact 0.6.6 commit `9557e79` and planning
+commit `1291ada`, require an explicit schema 7 or 8 selection, verify the exact
+source commit and published private-item schema, and refuse mismatched contracts
+without fallback. Both rows pass live ephemeral HTTP proofs. The schema-8 row
+proves required-null request metadata, exact reply round-trip and replay,
+private-inbox preservation, project-activity non-disclosure, missing/wrong-link
+rejection, and exact/no-match/project/kind claim isolation. This is provisional:
+checkpoint 2 remains open until the same proof passes against the exact final
+0.7.0 release-candidate commit after IK folds current main into its release
+branch. The current serial quality gate passes 1,767 tests at 87% aggregate
+branch-aware coverage with clean Ruff format and lint checks.
 
 **Exit proof:** the MGB and IK developers accept one affected-surface list,
 compatibility matrix, and decision log; the schema-7 path still passes; IK's

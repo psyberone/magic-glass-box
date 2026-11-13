@@ -86,6 +86,36 @@ before marking it handled.
 Closing a session is also explicit and idempotent. Krab permits it only for the
 session creator or a project admin and only after every item is terminal.
 
+## Cross-version compatibility proof
+
+The development proof starts only an ephemeral loopback Krab server and uses
+temporary Krab and MGB databases. It never probes or changes a registered Krab
+instance. The caller must select the expected wire schema explicitly; the
+proof does not infer capabilities from a server version and does not retry
+under another contract.
+
+```console
+PYTHONPATH=src python scripts/check_live_krab_transport.py \
+  --krab-source ../imitation-krab/src \
+  --krab-schema 7 \
+  --expected-source-commit <full-clean-commit>
+```
+
+When an expected commit is supplied, the checkout must resolve to that exact
+40-character commit and be clean. The proof also reads Krab's published
+resource schema and verifies that reply metadata is absent under schema 7 or
+required, nullable, and private-surface-only under schema 8. It then exercises
+the live HTTP transport, idempotent replay, private inbox, project activity,
+and interaction acceptance. Schema 8 additionally proves exact reply binding,
+missing/wrong-link rejection, and exact/no-match/project/kind work-claim
+filtering.
+
+Running this proof with `--krab-schema 8` is not activation. It does not change
+an MGB instance's selected contract or authorize schema-8 requests against a
+deployed server. The release proof must be rerun against the exact final Krab
+0.7.0 release-candidate commit; a planning-branch pass is provisional evidence
+only.
+
 ## Intended use
 
 This is an operator/coordinator edge over the existing typed Krab client. It is
