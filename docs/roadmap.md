@@ -3279,8 +3279,9 @@ themselves.
 
 ## Cross-project track: Imitation Krab 0.7.0 consumer integration
 
-**Status: active consumer work; IK contract handed off at `origin/0.7.0`
-commit `1291ada` on 2026-11-13; IK deployment deliberately held**
+**Status: checkpoint 1 complete locally; IK contract handed off at
+`origin/0.7.0` commit `1291ada` on 2026-11-13; cross-version fixture work is
+next and IK deployment remains deliberately held**
 
 This is a parallel compatibility track, not a new MGB milestone and not a
 reason to compress M19-M24. Imitation Krab owns the transport contract in its
@@ -3332,6 +3333,18 @@ correct-link acceptance, missing/wrong-link rejection, retained route and state
 checks, exact match and no-match behavior, project/kind isolation, replay,
 malformed values, and bounded responses. The ordinary 85% branch-aware coverage
 and 80% meaningful mutation-kill floors apply.
+
+Checkpoint 1 completed on 2026-11-13 without activating schema 8. The typed
+client now preserves omission versus explicit null on private inbox reply
+metadata, applies IK's published bounded opaque external-ID grammar to requests
+and responses, sends one exact queue filter, accepts a successful empty page,
+and rejects a response that violates the requested exact match. The legacy live
+transport proof remains green against the sibling 0.6.6 checkout. The full
+serial gate passes 1,763 tests at 87% branch-aware aggregate coverage. A fresh
+focused mutation run killed 178 of 199 affected mutants (89.45%); the surviving
+mutants change diagnostics or guards unreachable behind the existing 1 MiB
+HTTP response ceiling. Per-instance contract selection and every schema-8 write
+remain disabled pending the next checkpoints.
 
 **Exit proof:** the MGB and IK developers accept one affected-surface list,
 compatibility matrix, and decision log; the schema-7 path still passes; IK's

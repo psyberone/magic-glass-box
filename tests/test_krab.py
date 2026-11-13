@@ -601,6 +601,22 @@ class KrabClientTests(unittest.TestCase):
 
         self.assertEqual(parsed.completion_policy, "workflow")
 
+    def test_inbox_preserves_reply_binding_omission_null_and_exact_id(self) -> None:
+        request_id = "itm_" + "a" * 32
+        events = [inbox_event(sequence) for sequence in (7, 8, 9)]
+        events[1]["trusted_metadata"]["in_reply_to_item_id"] = None
+        events[2]["trusted_metadata"]["in_reply_to_item_id"] = request_id
+        client, _ = client_for(FakeResponse(200, inbox_response(events)))
+
+        legacy, nullable, linked = client.inbox("box-project").events
+
+        self.assertFalse(legacy.reply_binding_present)
+        self.assertIsNone(legacy.in_reply_to_item_id)
+        self.assertTrue(nullable.reply_binding_present)
+        self.assertIsNone(nullable.in_reply_to_item_id)
+        self.assertTrue(linked.reply_binding_present)
+        self.assertEqual(linked.in_reply_to_item_id, request_id)
+
     def test_inbox_accepts_and_validates_receipt_completion_policy(self) -> None:
         receipt_event = inbox_event(kind="status.changed")
         receipt_event["trusted_metadata"].update(
@@ -924,7 +940,21 @@ class KrabClientTests(unittest.TestCase):
         event["trusted_metadata"]["in_reply_to_item_id"] = request_id
         inbox_client, _ = client_for(FakeResponse(200, inbox_response([event])))
         parsed = inbox_client.inbox("box-project").events[0]
+        self.assertTrue(parsed.reply_binding_present)
         self.assertEqual(parsed.in_reply_to_item_id, request_id)
+
+        legacy_client, _ = client_for(
+            FakeResponse(200, session_item_response(created=False))
+        )
+        legacy = legacy_client.get_session_item("box-project", SESSION_ID, ITEM_ID)
+        self.assertFalse(legacy.reply_binding_present)
+
+        nullable_payload = session_item_response(created=False)
+        nullable_payload["trusted_metadata"]["in_reply_to_item_id"] = None
+        nullable_client, _ = client_for(FakeResponse(200, nullable_payload))
+        nullable = nullable_client.get_session_item("box-project", SESSION_ID, ITEM_ID)
+        self.assertTrue(nullable.reply_binding_present)
+        self.assertIsNone(nullable.in_reply_to_item_id)
 
         for value in ("not-an-item", 7):
             invalid_payload = session_item_response(created=False)
@@ -935,6 +965,16 @@ class KrabClientTests(unittest.TestCase):
                 self.assertRaisesRegex(KrabError, "reply binding"),
             ):
                 invalid.get_session_item("box-project", SESSION_ID, ITEM_ID)
+            invalid_event = inbox_event()
+            invalid_event["trusted_metadata"]["in_reply_to_item_id"] = value
+            invalid_inbox, _ = client_for(
+                FakeResponse(200, inbox_response([invalid_event]))
+            )
+            with (
+                self.subTest(inbox_value=value),
+                self.assertRaisesRegex(KrabError, "reply binding"),
+            ):
+                invalid_inbox.inbox("box-project")
 
     def test_session_item_accepts_legacy_and_receipt_completion_policies(self) -> None:
         legacy_client, _ = client_for(
@@ -1168,13 +1208,16 @@ class KrabClientTests(unittest.TestCase):
         )
 
     def test_work_claim_queue_is_typed_metadata_only_and_filterable(self) -> None:
-        client, connection = client_for(FakeResponse(200, work_claim_response()))
+        payload = work_claim_response()
+        payload["claims"][0]["trusted_metadata"]["external_id"] = "Owner/repository#42"
+        client, connection = client_for(FakeResponse(200, payload))
 
         page = client.work_claims(
             "box-project",
             kind="issue",
             status="under_review",
             assignee="agent_two",
+            external_id="Owner/repository#42",
         )
 
         self.assertEqual(
@@ -1187,7 +1230,7 @@ class KrabClientTests(unittest.TestCase):
                         claim_id=CLAIM_ID,
                         project_key="box-project",
                         kind="issue",
-                        external_id="owner/repository#42",
+                        external_id="Owner/repository#42",
                         status="under_review",
                         version=4,
                         review_round=1,
@@ -1201,9 +1244,58 @@ class KrabClientTests(unittest.TestCase):
         )
         self.assertEqual(
             connection.requests[0][1],
-            "/v1/projects/box-project/issues?status=under_review&assignee=agent_two",
+            "/v1/projects/box-project/issues?status=under_review&assignee=agent_two"
+            "&external_id=Owner%2Frepository%2342",
         )
         self.assertNotIn("untrusted_text", str(page))
+
+    def test_work_claim_queue_exact_external_id_no_match_is_empty(self) -> None:
+        payload = work_claim_response()
+        payload["trusted_metadata"]["count"] = 0
+        payload["claims"] = []
+        client, connection = client_for(FakeResponse(200, payload))
+
+        page = client.work_claims(
+            "box-project",
+            kind="issue",
+            external_id="Owner/repository#404",
+        )
+
+        self.assertEqual(page.claims, ())
+        self.assertEqual(
+            connection.requests[0][1],
+            "/v1/projects/box-project/issues?external_id=Owner%2Frepository%23404",
+        )
+
+    def test_work_claim_queue_accepts_external_id_size_boundary(self) -> None:
+        payload = work_claim_response()
+        payload["trusted_metadata"]["kind"] = "pull_request"
+        payload["trusted_metadata"]["count"] = 0
+        payload["claims"] = []
+        client, connection = client_for(FakeResponse(200, payload))
+        external_id = "x" * 256
+
+        page = client.work_claims(
+            "box-project",
+            kind="pull_request",
+            external_id=external_id,
+        )
+
+        self.assertEqual(page.claims, ())
+        self.assertEqual(
+            connection.requests[0][1],
+            "/v1/projects/box-project/pull-requests?external_id=" + external_id,
+        )
+
+    def test_work_claim_queue_rejects_external_id_filter_mismatch(self) -> None:
+        client, _ = client_for(FakeResponse(200, work_claim_response()))
+
+        with self.assertRaisesRegex(KrabError, "external ID filter"):
+            client.work_claims(
+                "box-project",
+                kind="issue",
+                external_id="Owner/repository#42",
+            )
 
     def test_work_claim_queue_supports_pull_requests_and_unassigned_work(self) -> None:
         payload = work_claim_response()
@@ -1229,6 +1321,17 @@ class KrabClientTests(unittest.TestCase):
             ({"kind": "task"}, "kind"),
             ({"kind": "issue", "status": "closed"}, "status"),
             ({"kind": "issue", "assignee": "Bad Handle"}, "handle"),
+            ({"kind": "issue", "external_id": ""}, "external ID"),
+            ({"kind": "issue", "external_id": "has space"}, "external ID"),
+            (
+                {
+                    "kind": "issue",
+                    "external_id": "caf\N{LATIN SMALL LETTER E WITH ACUTE}",
+                },
+                "external ID",
+            ),
+            ({"kind": "issue", "external_id": "x" * 257}, "external ID"),
+            ({"kind": "issue", "external_id": True}, "external ID"),
         )
         for kwargs, message in request_cases:
             with self.subTest(kwargs=kwargs):
@@ -1246,9 +1349,16 @@ class KrabClientTests(unittest.TestCase):
         wrong_kind = work_claim_response()
         wrong_kind["claims"][0]["trusted_metadata"]["kind"] = "pull_request"
         response_cases.append((wrong_kind, "kind"))
+        bad_list = work_claim_response()
+        bad_list["trusted_metadata"]["count"] = 0
+        bad_list["claims"] = {}
+        response_cases.append((bad_list, "list"))
         bad_claim = work_claim_response()
         bad_claim["claims"][0]["trusted_metadata"]["claim_id"] = ITEM_ID
         response_cases.append((bad_claim, "claim ID"))
+        bad_external_id = work_claim_response()
+        bad_external_id["claims"][0]["trusted_metadata"]["external_id"] = "has space"
+        response_cases.append((bad_external_id, "external ID"))
         bad_status = work_claim_response()
         bad_status["claims"][0]["trusted_metadata"]["status"] = "blocked"
         response_cases.append((bad_status, "status"))

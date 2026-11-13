@@ -27,6 +27,7 @@ MAX_NOTE_BYTES = 4 * 1024
 MAX_HISTORY_EVENTS = 128
 KRAB_HANDLE_RE = re.compile(r"^[a-z][a-z0-9_-]{2,31}$")
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,255}$")
 ITEM_STATUS = {
     "open.pending",
     "open.in_progress",
@@ -236,6 +237,7 @@ class InboxEvent:
     content_risk_flags: tuple[str, ...]
     completion_policy: str = "workflow"
     in_reply_to_item_id: str | None = None
+    reply_binding_present: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -399,6 +401,12 @@ def _idempotency_key(value: object) -> str:
     return value
 
 
+def _external_id(value: object) -> str:
+    if not isinstance(value, str) or EXTERNAL_ID_RE.fullmatch(value) is None:
+        raise KrabError("invalid work-claim external ID")
+    return value
+
+
 def _user_ref(value: object, label: str) -> KrabUserRef:
     item = _exact_object(value, fields={"user_id", "handle"}, label=label)
     try:
@@ -443,9 +451,7 @@ def _work_claim(value: object) -> WorkClaimRef | None:
     return WorkClaimRef(
         claim_id=claim_id,
         kind=kind,
-        external_id=_text(
-            item["external_id"], label="work-claim external ID", max_bytes=256
-        ),
+        external_id=_external_id(item["external_id"]),
     )
 
 
@@ -594,6 +600,7 @@ def _inbox_event(value: object, *, project_key: str) -> InboxEvent:
         item_id = validate_krab_id(metadata["item_id"], "itm")
     except ValueError as exc:
         raise KrabError("invalid inbox event object ID") from exc
+    reply_binding_present = "in_reply_to_item_id" in metadata
     in_reply_to_item_id = _reply_binding(metadata, label="inbox event")
     from_status = _item_status(metadata["from_status"], nullable=True)
     to_status = _item_status(metadata["to_status"], nullable=True)
@@ -642,6 +649,7 @@ def _inbox_event(value: object, *, project_key: str) -> InboxEvent:
         ),
         completion_policy=completion_policy,
         in_reply_to_item_id=in_reply_to_item_id,
+        reply_binding_present=reply_binding_present,
     )
 
 
@@ -1271,6 +1279,7 @@ class KrabClient:
         kind: str,
         status: str | None = None,
         assignee: str | None = None,
+        external_id: str | None = None,
     ) -> WorkClaimPage:
         try:
             key = validate_project_key(project_key)
@@ -1284,11 +1293,15 @@ class KrabClient:
             raise KrabError("invalid work-claim status")
         if assignee is not None:
             assignee = _handle(assignee)
+        if external_id is not None:
+            external_id = _external_id(external_id)
         query: dict[str, str] = {}
         if status is not None:
             query["status"] = status
         if assignee is not None:
             query["assignee"] = assignee
+        if external_id is not None:
+            query["external_id"] = external_id
         payload = _exact_object(
             self._request(
                 "/v1/projects/" + quote(key, safe="") + "/" + WORK_CLAIM_PATHS[kind],
@@ -1313,6 +1326,10 @@ class KrabClient:
         if count != len(entries):
             raise KrabError("work-claim count does not match the response")
         claims = tuple(self._work_claim(entry, key, kind) for entry in entries)
+        if external_id is not None and any(
+            claim.external_id != external_id for claim in claims
+        ):
+            raise KrabError("work-claim response does not match external ID filter")
         if len({claim.claim_id for claim in claims}) != len(claims):
             raise KrabError("work-claim response contains duplicate claims")
         return WorkClaimPage(project_key=key, kind=kind, claims=claims)
@@ -1364,11 +1381,7 @@ class KrabClient:
             claim_id=claim_id,
             project_key=project_key,
             kind=kind,
-            external_id=_text(
-                metadata["external_id"],
-                label="work-claim external ID",
-                max_bytes=256,
-            ),
+            external_id=_external_id(metadata["external_id"]),
             status=claim_status,
             version=_integer(
                 metadata["version"], minimum=1, label="work-claim version"
