@@ -718,8 +718,7 @@ The proof needs no credential and makes no provider request. See
 [docs/worker-storage.md](docs/worker-storage.md) for the authority and recovery
 contract.
 
-The in-progress M19B controller appliance has a retained local packaging and
-identity proof:
+The M19B controller appliance has retained local packaging and identity proofs:
 
 ```console
 docker build --file docker/remote-runner-appliance.Dockerfile \
@@ -730,9 +729,7 @@ make live-remote-appliance
 This starts the exact image as a non-root, read-only, networkless controller,
 uses the configured numeric user to inspect its Docker engine, and binds the
 live controller policy and immutable deployment identity to a literal forced
-command. It is not yet the forced-SSH remote acceptance proof; the M15
-host-installed runner remains the accepted remote deployment until that proof
-passes. See
+command. See
 [docs/containerized-runner-appliance.md](docs/containerized-runner-appliance.md).
 
 The explicitly authorized forced-SSH checkpoint can be repeated against an
@@ -747,8 +744,27 @@ make live-remote-appliance-ssh \
 ```
 
 It uses a temporary restricted and expiring key, cleans every ephemeral remote
-object, and retains the exact image. The complete remote job/recovery/isolation
-matrix is still required before the appliance replaces the M15 deployment.
+object, and retains the exact image.
+
+The complete remote job/recovery/isolation matrix can be repeated with locally
+built unique image tags:
+
+```console
+make live-remote-appliance-execution \
+  M19B_EXECUTION_PROOF_ARGS="--repository '$PWD' \
+    --administrative-host forge \
+    --controller-image magic-glass-box/remote-runner:<unique-tag> \
+    --proof-image magic-glass-box/m15-proof:<unique-tag> \
+    --proof-id forge-YYYYMMDD-a \
+    --proof-root /absolute/private/new-proof-root \
+    --confirmation I_UNDERSTAND_THIS_RUNS_REMOTE_APPLIANCE_JOBS"
+```
+
+The accepted `forge-20261113-j` proof passed five exact job containers,
+controller-restart reconciliation without duplication, cancellation, unpolled
+timeout, isolation, evidence, containment, and exact cleanup in explicit
+`host_authority` mode. Preferred rootless deployment remains the M19B exit
+work.
 
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected

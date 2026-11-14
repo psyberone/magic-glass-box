@@ -3402,7 +3402,8 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A is complete and M19B checkpoint 3 is implemented**
+**Status: active; M19A is complete and M19B checkpoint 4 is accepted in
+explicit `host_authority` mode; the preferred rootless proof remains**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3537,11 +3538,11 @@ deployment authority and 97% for its CLI. Focused mutation killed 931 of 1,027
 mutants (90.65%); surviving mutations are diagnostic text or behaviorally
 equivalent validation/encoding forms.
 
-This is not yet the forced-SSH checkpoint or the milestone exit. Installation
-of the dedicated forced key, proof that caller command text is ignored,
-fail-closed remote substitution/stoppage, remote restart/reconciliation, the
-full M15 operation matrix, job isolation, and preferred rootless-engine proof
-remain.
+At checkpoint 2, the implementation did not yet include the forced-SSH
+checkpoint or satisfy the milestone exit. Installation of the dedicated forced
+key, proof that caller command text is ignored, fail-closed remote
+substitution/stoppage, remote restart/reconciliation, the full M15 operation
+matrix, job isolation, and preferred rootless-engine proof remained.
 
 Checkpoint 3 is implemented and passed live on `forge`. A repeatable,
 explicitly confirmed proof loads or verifies the exact pinned image, provisions
@@ -3566,21 +3567,41 @@ The checkpoint's serial gate passes 1,850 tests at 86% aggregate branch-aware
 coverage. A focused mutation campaign for the shared OpenSSH quoting boundary
 killed 21 of 26 mutants (80.77%); all survivors changed diagnostic text only.
 
-Checkpoint 4's pre-live harness is implemented. Its first real-job preflight
-found that a controller named volume and the host Docker daemon do not share a
-path namespace: `/var/lib/magic-glass-box` inside the controller was not the
-same bind source on the host. Appliance state is now an operator-private bind
-mounted at one identical absolute source/destination, and inspection rejects
-any mismatch. The retained matrix reuses M15 to cover exact-candidate lost
-response, controller restart before reconciliation, cancellation, unpolled
-watchdog timeout, evidence collection, two-job contamination, worker
-credential/Docker isolation, and unique exact host mounts. It is not yet live
-accepted. After that host-authority proof, the preferred rootless engine still
-remains before claiming the M19B exit.
+Checkpoint 4 is accepted live in explicit `host_authority` mode. Its first
+real-job preflight found that a controller named volume and the host Docker
+daemon do not share a path namespace: `/var/lib/magic-glass-box` inside the
+controller was not the same bind source on the host. Appliance state is now an
+operator-private bind mounted at one identical absolute source/destination,
+and inspection rejects any mismatch. The retained matrix reuses M15 to cover
+exact-candidate lost response, controller restart before reconciliation,
+cancellation, unpolled watchdog timeout, evidence collection, two-job
+contamination, worker credential/Docker isolation, and unique exact host
+mounts.
 
-The checkpoint-4 pre-live candidate passes 1,857 serial tests at 86% aggregate
-branch-aware coverage. Focused mutation of the deployment authority killed 785
-of 874 mutants (89.82%).
+The accepted `forge-20261113-j` run inspected five job containers. It retained
+the exact `uncertain -> succeeded` lost-response sequence across a controller
+restart with one execution ID, explicit cancellation, a watchdog-enforced
+timeout with exit code `124` and no client poll, and two successful isolation
+jobs bound to one token digest. Every job used the pinned proof image, numeric
+non-root user, network-none/read-only runtime, credential-free environment,
+and two unique exact state-directory binds. Post-run verification found no
+proof controller, job container, state directory, config volume, SSH marker,
+backup, or ephemeral private key; both exact images and private mode-`0600`
+reports were retained.
+
+The live waves also found and fixed read-only-controller archive spooling, an
+overloaded artifact/file-size limit, and result-bundle evidence unwrapping.
+Archive rollover now stays in private durable state, the job-wide 64 MiB file
+bound remains separate from the 1 MiB collected-artifact ceiling, and quality
+and isolation evidence must match the canonical result manifest, exact path,
+blob size, and blob digest. The preferred rootless engine still remains before
+claiming the M19B exit.
+
+The accepted checkpoint's final serial gate passes 1,860 tests at 86%
+aggregate branch-aware coverage. Its exact changed-boundary mutation selection
+killed 5 of 5 mutants (100%), including removal of the private spool directory
+and every generated mutation in `DockerCLI.create`. The broader focused
+deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).
 
 - Pin the forced command to `docker exec -i` against one exact controller
   container ID and one fixed runner entrypoint. Ignore caller command text,
@@ -3607,9 +3628,11 @@ runs in a disposable job container rather than the controller. The complete
 design and acceptance boundary are in
 [containerized-runner-appliance.md](containerized-runner-appliance.md).
 
-**Milestone exit:** M19A's local enforcement proof and M19B's repeatable remote
-appliance proof both pass. An appliance that standardizes deployment while
-still requiring the unenforced-storage acknowledgement does not complete M19.
+**Milestone exit:** M19A's local enforcement proof and M19B's repeatable
+preferred-rootless remote appliance proof both pass. The accepted
+`host_authority` compatibility proof does not by itself complete M19. An
+appliance that standardizes deployment while still requiring the
+unenforced-storage acknowledgement does not complete M19 either.
 
 ## Milestone 20: work readiness and human-approved plans
 

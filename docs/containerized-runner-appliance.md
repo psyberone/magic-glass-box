@@ -1,9 +1,8 @@
 # Containerized remote runner appliance
 
-**Status: active Milestone 19B. Checkpoint 3 proves the dedicated forced-SSH
-boundary against `forge`; the checkpoint-4 job/recovery/isolation harness is
-implemented but not yet accepted live, and a preferred rootless deployment
-remains.**
+**Status: active Milestone 19B. Checkpoint 4 is accepted in explicit
+`host_authority` mode against `forge`; the preferred rootless deployment still
+remains before the milestone exit.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -54,8 +53,9 @@ An appliance-backed SSH controller requires:
 2. An operator-loaded runner image pinned by immutable image ID. MGB never
    pulls or selects it during an invocation.
 3. One already-running controller container with a read-only root, fixed
-   non-root user, no external network, bounded resources, a private persistent
-   state volume, and access to one explicitly selected Docker engine.
+   non-root user, no external network, bounded resources, one operator-private
+   state directory bind mounted at the same absolute host/container path, and
+   access to one explicitly selected Docker engine.
 4. A dedicated SSH key whose `authorized_keys` entry uses `restrict` and a
    fixed command equivalent to:
 
@@ -117,9 +117,10 @@ existing bounded status and evidence documents.
 
 ## Lifecycle
 
-- **Install:** load the pinned image, create the private state volume, start the
-  controller with fixed limits, inspect it, then install the forced key.
-- **Restart:** restart the same container ID with its durable state volume; an
+- **Install:** load the pinned image, create the private state directory and
+  configuration volume, start the controller with fixed limits, inspect it,
+  then install the forced key.
+- **Restart:** restart the same container ID with its durable state bind; an
   interrupted invocation is reconciled through the ordinary operation ledger.
 - **Upgrade:** create and inspect a new controller beside the old one, drain
   active jobs, atomically switch the forced-command entry and registered
@@ -153,9 +154,9 @@ admission proof:
 - credentials and private host/container paths remain absent from core state,
   worker-visible material, and normalized evidence.
 
-Until that proof passes, the M15 host-installed runner remains the accepted
-implementation and this document makes no portability or security claim for
-the appliance deployment.
+Checkpoint 4 now establishes that proof for explicit `host_authority` mode.
+It does not establish the preferred rootless-engine boundary; M19B and the
+overall M19 exit remain open until that separate proof passes.
 
 ## Implemented checkpoint 1
 
@@ -280,7 +281,7 @@ M15 exact-candidate/lost-response/cancellation/timeout/evidence matrix,
 job-to-job contamination proof, worker-visible containment, and a preferred
 rootless-engine deployment remain checkpoint 4 and milestone-exit work.
 
-## Checkpoint 4 pre-live implementation
+## Checkpoint 4 accepted host-authority proof
 
 The first real-job preflight found an important namespace error before a job
 was launched. A named state volume appears at `/var/lib/magic-glass-box` inside
@@ -296,7 +297,7 @@ binds inside the exact durable state that the controller initialized.
 
 The checkpoint-4 harness composes the existing M15 proof through the forced
 controller rather than defining a second execution protocol. It declares five
-digest-bound recipes and will prove:
+digest-bound recipes and proves:
 
 - an exact-candidate quality job whose first successful submit response is
   discarded, followed by a controller restart and reconciliation to the same
@@ -310,10 +311,38 @@ digest-bound recipes and will prove:
   and read-only runtime, credential-free environment, and two unique exact
   state-directory binds.
 
-The live run remains intentionally pending until this harness is committed as
-a clean candidate. Passing it in explicit `host_authority` mode will close the
-job matrix, not the preferred-rootless milestone exit.
+The accepted `forge-20261113-j` run used controller image
+`sha256:4a201dd13e7d11f9a53e8e211259c8670d7f71bb330083862f5ce3aa0157e45d`
+and proof image
+`sha256:aeb483ff04c8db4977bb32822b7ba8f83c726266de9b50b3a517c1ddcf98373f`.
+It inspected five distinct job containers and unique workspace/artifact mount
+sources. The first quality submit produced the retained
+`uncertain -> succeeded` attempt sequence, the controller restarted before
+reconciliation, and the recovered execution ID was not duplicated. Explicit
+cancellation ended `cancelled`; the unpolled watchdog ended `failed` with exit
+code `124` after the configured 15-second observation window; both isolation
+jobs succeeded and bound their evidence to one one-way token digest.
 
-The pre-live candidate's serial gate passes 1,857 tests at 86% aggregate
-branch-aware coverage. The focused deployment-authority mutation campaign
-killed 785 of 874 mutants (89.82%).
+The live run exposed and closed three integration defects before acceptance:
+
+- Docker bind sources are interpreted in the daemon's host namespace, so
+  durable controller state is now a same-absolute-path private bind rather
+  than a controller-only named volume.
+- archive validation that rolls over its 1 MiB in-memory spool now uses the
+  private job directory instead of the read-only controller `/tmp`;
+- the container-wide 64 MiB file-size ceiling is distinct from the tighter
+  1 MiB artifact-upload ceiling, and collected evidence is validated as a
+  manifest-bound result blob rather than mistaken for the worker upload tar.
+
+Both retained reports use mode `0600`. Independent post-run checks found no
+proof controller, job container, state directory, configuration volume, SSH
+authorization marker, backup, or local ephemeral private key. The two exact
+remote images were intentionally retained. This accepts the complete job
+matrix in explicit `host_authority` mode; it does not satisfy the preferred
+rootless milestone exit.
+
+The accepted checkpoint's final serial gate passes 1,860 tests at 86%
+aggregate branch-aware coverage. Its exact changed-boundary mutation selection
+killed 5 of 5 mutants (100%), including removal of the private spool directory
+and every generated mutation in `DockerCLI.create`. The broader focused
+deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).

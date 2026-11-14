@@ -150,10 +150,10 @@ example is `examples/remote-runner-appliance-config.json`, and
 `magic-glass-box-remote-appliance inspect --container-id <exact-id>` binds the
 live controller, engine, deployment identity, and literal forced command using
 only fixed bounded Docker reads. `make live-remote-appliance` proves those
-local image/identity checks in explicit host-authority mode. Until the
-forced-SSH and full remote proof in
-`docs/containerized-runner-appliance.md` pass, the host-installed deployment
-above remains the accepted remote implementation.
+local image/identity checks in explicit host-authority mode. The forced-SSH and
+full remote proof in `docs/containerized-runner-appliance.md` now pass in
+explicit `host_authority` compatibility mode; preferred rootless deployment
+remains the M19B exit work.
 
 The forced-SSH boundary itself has a separate explicitly confirmed proof:
 
@@ -176,8 +176,10 @@ It requires locally built, uniquely tagged controller and M15 proof images and
 an explicit confirmation. It reuses this document's exact-candidate M15 path,
 restarts the controller between a lost submit response and reconciliation,
 then exercises cancellation, watchdog timeout, two-job isolation, evidence,
-and host-side mount/credential inspection. The harness is implemented; its
-first accepted live invocation is still pending.
+and host-side mount/credential inspection. The accepted
+`forge-20261113-j` invocation passed all five jobs in explicit
+`host_authority` mode and completed exact cleanup. A preferred-rootless proof
+still remains before M19B exit.
 
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret
