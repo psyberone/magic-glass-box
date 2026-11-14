@@ -46,6 +46,8 @@ FORBIDDEN_JOB_ENVIRONMENT = frozenset(
     }
 )
 EXECUTION_ID_RE = re.compile(r"^rex_[0-9a-f]{32}$")
+FAILURE_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+FAILURE_DOCUMENTS = frozenset({"runtime.json", "source.json", "status.json"})
 
 
 def _load_sibling(name: str) -> ModuleType:
@@ -374,6 +376,104 @@ def _state_execution_ids(
     return tuple(value)
 
 
+def validate_failure_inventory(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list) or len(value) > 16:
+        raise ProofError("proof failure inventory is invalid")
+    result: list[dict[str, object]] = []
+    for raw in value:
+        if not isinstance(raw, Mapping) or set(raw) != {
+            "documents",
+            "entries",
+            "execution_id",
+        }:
+            raise ProofError("proof failure inventory is invalid")
+        execution_id = raw["execution_id"]
+        entries = raw["entries"]
+        documents = raw["documents"]
+        if (
+            not isinstance(execution_id, str)
+            or EXECUTION_ID_RE.fullmatch(execution_id) is None
+            or not isinstance(entries, list)
+            or len(entries) > 32
+            or entries != sorted(set(entries))
+            or any(
+                not isinstance(entry, str) or FAILURE_ENTRY_RE.fullmatch(entry) is None
+                for entry in entries
+            )
+            or not isinstance(documents, Mapping)
+            or not set(documents).issubset(FAILURE_DOCUMENTS)
+            or any(not isinstance(document, Mapping) for document in documents.values())
+            or any(name not in entries for name in documents)
+        ):
+            raise ProofError("proof failure inventory is invalid")
+        result.append(
+            {
+                "documents": {
+                    name: dict(document) for name, document in documents.items()
+                },
+                "entries": list(entries),
+                "execution_id": execution_id,
+            }
+        )
+    if [item["execution_id"] for item in result] != sorted(
+        item["execution_id"] for item in result
+    ):
+        raise ProofError("proof failure inventory is invalid")
+    return result
+
+
+def _state_failure_inventory(
+    admin: object, *, image: str, state_directory: str
+) -> list[dict[str, object]]:
+    program = """import json, os, re
+root = "/state/jobs"
+allowed = ("runtime.json", "source.json", "status.json")
+items = []
+for execution_id in sorted(os.listdir(root)) if os.path.isdir(root) else ():
+    if re.fullmatch(r"rex_[0-9a-f]{32}", execution_id) is None:
+        continue
+    directory = os.path.join(root, execution_id)
+    entries = sorted(os.listdir(directory))
+    documents = {}
+    for name in allowed:
+        path = os.path.join(directory, name)
+        try:
+            with open(path, "rb") as stream:
+                raw = stream.read(65537)
+            value = json.loads(raw)
+            if len(raw) <= 65536 and isinstance(value, dict):
+                documents[name] = value
+        except (OSError, ValueError):
+            pass
+    items.append(
+        {"documents": documents, "entries": entries, "execution_id": execution_id}
+    )
+print(json.dumps(items, sort_keys=True, separators=(",", ":")))
+"""
+    result = admin.run(
+        [
+            boundary.REMOTE_DOCKER,
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/usr/local/bin/python",
+            "--mount",
+            f"type=bind,src={state_directory},dst=/state,readonly",
+            image,
+            "-c",
+            program,
+        ],
+        timeout=120,
+    )
+    return validate_failure_inventory(
+        boundary._strict_json(result.stdout, subject="proof failure inventory")
+    )
+
+
 def _write_report(root: Path, value: Mapping[str, object]) -> None:
     execution.write_private_json(root / "report.json", value)
 
@@ -685,6 +785,22 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         }
     except BaseException as exc:
         body_error = exc
+        try:
+            state_exists = admin.run(
+                ["/usr/bin/test", "-e", state_directory], allow_failure=True
+            )
+            if state_exists.returncode == 0:
+                inventory = _state_failure_inventory(
+                    admin,
+                    image=args.controller_image,
+                    state_directory=state_directory,
+                )
+                execution.write_private_json(
+                    proof_root / "failure-state.json",
+                    {"jobs": inventory, "schema_version": 1},
+                )
+        except BaseException:
+            body_error.add_note("bounded failure inventory was unavailable")
     finally:
         if key_cleanup_needed:
             try:

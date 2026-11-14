@@ -26,6 +26,37 @@ def load_proof_module():
 
 
 class M19BApplianceExecutionProofTests(unittest.TestCase):
+    def test_failure_inventory_is_bounded_to_safe_job_state(self) -> None:
+        proof = load_proof_module()
+        execution_id = "rex_" + "1" * 32
+        document = [
+            {
+                "documents": {
+                    "runtime.json": {
+                        "container_name": "mgb-" + "1" * 32,
+                        "phase": "create_dispatched",
+                    },
+                    "source.json": {"bytes": 123, "sha256": "2" * 64},
+                },
+                "entries": [
+                    "artifact-upload.tar.gz",
+                    "runtime.json",
+                    "source.json",
+                    "workspace",
+                ],
+                "execution_id": execution_id,
+            }
+        ]
+
+        self.assertEqual(proof.validate_failure_inventory(document), document)
+        for mutation in (
+            [{**document[0], "entries": ["workspace/secret"]}],
+            [{**document[0], "documents": {"job.json": {}}}],
+            [{**document[0], "execution_id": "not-an-execution"}],
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(proof.ProofError):
+                proof.validate_failure_inventory(mutation)
+
     def test_matrix_config_pins_five_recipes_and_host_visible_state(self) -> None:
         proof = load_proof_module()
         controller_image = "sha256:" + "1" * 64
