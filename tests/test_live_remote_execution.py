@@ -32,6 +32,42 @@ def load_live_proof_module():
     return module
 
 
+def collected_result_bundle(path: str, payload: bytes) -> bytes:
+    digest = hashlib.sha256(payload).hexdigest()
+    manifest = json.dumps(
+        {
+            "attempt_id": "att_" + "1" * 32,
+            "changes": [
+                {
+                    "after": {
+                        "kind": "file",
+                        "mode": 0o644,
+                        "sha256": digest,
+                        "size": len(payload),
+                    },
+                    "before": None,
+                    "operation": "added",
+                    "path": path,
+                }
+            ],
+            "schema_version": 1,
+            "source_revision": "a" * 40,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        for name, content in (
+            ("manifest.json", manifest),
+            (f"blobs/{digest}", payload),
+        ):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return output.getvalue()
+
+
 class M15LiveRemoteExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -152,39 +188,7 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
 
         def evidence(summary: dict[str, object]) -> dict[str, object]:
             payload = (json.dumps(summary, sort_keys=True) + "\n").encode()
-            digest = hashlib.sha256(payload).hexdigest()
-            manifest = json.dumps(
-                {
-                    "attempt_id": "att_" + "1" * 32,
-                    "changes": [
-                        {
-                            "after": {
-                                "kind": "file",
-                                "mode": 0o644,
-                                "sha256": digest,
-                                "size": len(payload),
-                            },
-                            "before": None,
-                            "operation": "added",
-                            "path": "m15-proof.json",
-                        }
-                    ],
-                    "schema_version": 1,
-                    "source_revision": "a" * 40,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-            output = io.BytesIO()
-            with tarfile.open(fileobj=output, mode="w:gz") as archive:
-                for name, content in (
-                    ("manifest.json", manifest),
-                    (f"blobs/{digest}", payload),
-                ):
-                    member = tarfile.TarInfo(name)
-                    member.size = len(content)
-                    archive.addfile(member, io.BytesIO(content))
-            bundle = output.getvalue()
+            bundle = collected_result_bundle("m15-proof.json", payload)
             return {
                 "artifact_bundle": base64.b64encode(bundle).decode("ascii"),
                 "artifact_bytes": len(bundle),
@@ -289,14 +293,9 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
             "token_sha256": token_sha256,
         }
         payload = (json.dumps(summary, sort_keys=True) + "\n").encode()
-        output = io.BytesIO()
-        with tarfile.open(fileobj=output, mode="w:gz") as archive:
-            member = tarfile.TarInfo("m19b-isolation.json")
-            member.size = len(payload)
-            archive.addfile(member, io.BytesIO(payload))
 
         proof._assert_isolation_artifact(
-            output.getvalue(),
+            collected_result_bundle("m19b-isolation.json", payload),
             expected_phase="isolated",
             expected_token_sha256=token_sha256,
         )
@@ -307,14 +306,9 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
         ):
             changed = {**summary, field: value}
             changed_payload = (json.dumps(changed, sort_keys=True) + "\n").encode()
-            changed_output = io.BytesIO()
-            with tarfile.open(fileobj=changed_output, mode="w:gz") as archive:
-                member = tarfile.TarInfo("m19b-isolation.json")
-                member.size = len(changed_payload)
-                archive.addfile(member, io.BytesIO(changed_payload))
             with self.subTest(field=field), self.assertRaises(proof.LiveProofError):
                 proof._assert_isolation_artifact(
-                    changed_output.getvalue(),
+                    collected_result_bundle("m19b-isolation.json", changed_payload),
                     expected_phase="isolated",
                     expected_token_sha256=token_sha256,
                 )

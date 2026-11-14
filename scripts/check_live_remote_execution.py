@@ -696,7 +696,9 @@ def _assert_evidence(
     return dict(execution)
 
 
-def _assert_quality_artifact(bundle: bytes) -> None:
+def _collected_payload(bundle: bytes, *, expected_path: str, subject: str) -> bytes:
+    if expected_path not in {"m15-proof.json", "m19b-isolation.json"}:
+        raise LiveProofError(f"{subject} expectation is invalid")
     with tempfile.TemporaryDirectory(prefix="mgb15-result-") as raw:
         result_directory = Path(raw)
         result_directory.chmod(0o700)
@@ -718,16 +720,16 @@ def _assert_quality_artifact(bundle: bytes) -> None:
             RemoteRunnerError,
             ResultError,
         ) as exc:
-            raise LiveProofError("remote quality artifact is invalid") from exc
+            raise LiveProofError(f"{subject} is invalid") from exc
         if (
             manifest.canonical.encode("utf-8") != manifest_raw
             or len(manifest.changes) != 1
         ):
-            raise LiveProofError("remote quality artifact is invalid")
+            raise LiveProofError(f"{subject} is invalid")
         change = manifest.changes[0]
         state = change.after
         if (
-            change.path != "m15-proof.json"
+            change.path != expected_path
             or change.operation != "added"
             or change.before is not None
             or state is None
@@ -736,7 +738,7 @@ def _assert_quality_artifact(bundle: bytes) -> None:
             or state.sha256 is None
             or state.size is None
         ):
-            raise LiveProofError("remote quality artifact is invalid")
+            raise LiveProofError(f"{subject} is invalid")
         blob_path = result_directory / "blobs" / state.sha256
         expected_paths = {
             "blobs",
@@ -747,18 +749,26 @@ def _assert_quality_artifact(bundle: bytes) -> None:
             path.relative_to(result_directory).as_posix()
             for path in result_directory.rglob("*")
         } != expected_paths:
-            raise LiveProofError("remote quality artifact is invalid")
+            raise LiveProofError(f"{subject} is invalid")
         try:
-            worker_bundle = blob_path.read_bytes()
+            payload = blob_path.read_bytes()
         except OSError as exc:
-            raise LiveProofError("remote quality artifact is invalid") from exc
+            raise LiveProofError(f"{subject} is invalid") from exc
         if (
-            len(worker_bundle) != state.size
-            or hashlib.sha256(worker_bundle).hexdigest() != state.sha256
+            len(payload) != state.size
+            or hashlib.sha256(payload).hexdigest() != state.sha256
         ):
-            raise LiveProofError("remote quality artifact is invalid")
+            raise LiveProofError(f"{subject} is invalid")
+        return payload
 
-    payload = worker_bundle
+
+def _assert_quality_artifact(bundle: bytes) -> None:
+    payload = _collected_payload(
+        bundle,
+        expected_path="m15-proof.json",
+        subject="remote quality artifact",
+    )
+
     if not payload or len(payload) > 64 * 1024:
         raise LiveProofError("remote quality artifact is invalid")
     try:
@@ -819,25 +829,13 @@ def _assert_isolation_artifact(
         or SHA256_RE.fullmatch(expected_token_sha256) is None
     ):
         raise LiveProofError("remote isolation artifact expectation is invalid")
-    with tempfile.TemporaryDirectory(prefix="mgb19b-isolation-") as raw:
-        destination = Path(raw)
-        destination.chmod(0o700)
-        try:
-            ArtifactArchiveMaterializer().materialize(
-                bundle,
-                destination,
-                max_bytes=1024 * 1024,
-                max_paths=1,
-            )
-        except RemoteRunnerError as exc:
-            raise LiveProofError("remote isolation artifact is invalid") from exc
-        evidence_path = destination / "m19b-isolation.json"
-        try:
-            payload = evidence_path.read_bytes()
-        except OSError as exc:
-            raise LiveProofError("remote isolation artifact is invalid") from exc
-        if not payload or len(payload) > 64 * 1024:
-            raise LiveProofError("remote isolation artifact is invalid")
+    payload = _collected_payload(
+        bundle,
+        expected_path="m19b-isolation.json",
+        subject="remote isolation artifact",
+    )
+    if not payload or len(payload) > 64 * 1024:
+        raise LiveProofError("remote isolation artifact is invalid")
     try:
         document = json.loads(payload.decode("utf-8", "strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
