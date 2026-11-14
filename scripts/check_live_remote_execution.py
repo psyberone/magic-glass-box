@@ -758,25 +758,9 @@ def _assert_quality_artifact(bundle: bytes) -> None:
         ):
             raise LiveProofError("remote quality artifact is invalid")
 
-    with tempfile.TemporaryDirectory(prefix="mgb15-evidence-") as raw:
-        destination = Path(raw)
-        destination.chmod(0o700)
-        try:
-            ArtifactArchiveMaterializer().materialize(
-                worker_bundle,
-                destination,
-                max_bytes=1024 * 1024,
-                max_paths=1,
-            )
-        except RemoteRunnerError as exc:
-            raise LiveProofError("remote quality artifact is invalid") from exc
-        evidence_path = destination / "m15-proof.json"
-        try:
-            payload = evidence_path.read_bytes()
-        except OSError as exc:
-            raise LiveProofError("remote quality artifact is invalid") from exc
-        if not payload or len(payload) > 64 * 1024:
-            raise LiveProofError("remote quality artifact is invalid")
+    payload = worker_bundle
+    if not payload or len(payload) > 64 * 1024:
+        raise LiveProofError("remote quality artifact is invalid")
     try:
         document = json.loads(payload.decode("utf-8", "strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:

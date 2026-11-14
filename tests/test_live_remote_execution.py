@@ -152,13 +152,7 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
 
         def evidence(summary: dict[str, object]) -> dict[str, object]:
             payload = (json.dumps(summary, sort_keys=True) + "\n").encode()
-            worker_output = io.BytesIO()
-            with tarfile.open(fileobj=worker_output, mode="w:gz") as archive:
-                member = tarfile.TarInfo("m15-proof.json")
-                member.size = len(payload)
-                archive.addfile(member, io.BytesIO(payload))
-            worker_bundle = worker_output.getvalue()
-            digest = hashlib.sha256(worker_bundle).hexdigest()
+            digest = hashlib.sha256(payload).hexdigest()
             manifest = json.dumps(
                 {
                     "attempt_id": "att_" + "1" * 32,
@@ -168,7 +162,7 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
                                 "kind": "file",
                                 "mode": 0o644,
                                 "sha256": digest,
-                                "size": len(worker_bundle),
+                                "size": len(payload),
                             },
                             "before": None,
                             "operation": "added",
@@ -185,7 +179,7 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
             with tarfile.open(fileobj=output, mode="w:gz") as archive:
                 for name, content in (
                     ("manifest.json", manifest),
-                    (f"blobs/{digest}", worker_bundle),
+                    (f"blobs/{digest}", payload),
                 ):
                     member = tarfile.TarInfo(name)
                     member.size = len(content)
