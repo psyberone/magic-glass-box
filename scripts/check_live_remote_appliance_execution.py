@@ -93,7 +93,7 @@ def matrix_appliance_config(
     common = {
         "cpu_millis": 2000,
         "image_id": proof_image_id,
-        "max_artifact_bytes": 4194304,
+        "max_artifact_bytes": 1048576,
         "max_artifacts": 1000,
         "memory_bytes": 2147483648,
         "pids_limit": 256,

@@ -1591,7 +1591,7 @@ class DockerCommandBoundaryTests(unittest.TestCase):
                 "type=bind,src=/private/tmp/artifact-upload.tar.gz,"
                 "dst=/mgb-artifacts.tar.gz",
                 "--ulimit",
-                "fsize=1048576:1048576",
+                "fsize=67108864:67108864",
                 "--env",
                 "MGB_ARTIFACT_PATH=/mgb-artifacts.tar.gz",
                 "--log-driver",
@@ -1643,7 +1643,7 @@ class DockerCommandBoundaryTests(unittest.TestCase):
         )
         minimum_command = runner.calls[1]["command"]
         assert isinstance(minimum_command, list)
-        self.assertIn("fsize=1:1", minimum_command)
+        self.assertIn("fsize=67108864:67108864", minimum_command)
 
     def test_image_policy_rejects_root_and_declared_volumes(self) -> None:
         runner = CapturingCommandRunner(

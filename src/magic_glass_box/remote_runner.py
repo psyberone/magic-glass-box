@@ -64,6 +64,7 @@ MAX_SOURCE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_EXTENSION_BYTES = 64 * 1024
 MAX_ARCHIVE_EXTENSION_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_DOCKER_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_JOB_FILE_BYTES = 64 * 1024 * 1024
 MAX_CONCURRENT_REMOTE_JOBS = 4
 MAX_WATCHDOG_SLEEP_SECONDS = 30.0
 TIMEOUT_EXIT_CODE = 124
@@ -741,6 +742,9 @@ class DockerCLI:
         max_artifact_bytes = values["max_artifact_bytes"]
         if not isinstance(max_artifact_bytes, int) or max_artifact_bytes < 1:
             raise RemoteRunnerError("Docker artifact limit is invalid")
+        # RLIMIT_FSIZE is process-wide, so keep it large enough for bounded test
+        # scratch while the host collector enforces the tighter artifact ceiling.
+        file_size_bytes = max(max_artifact_bytes, MAX_JOB_FILE_BYTES)
         self._run(
             [
                 "create",
@@ -770,7 +774,7 @@ class DockerCLI:
                 "--mount",
                 f"type=bind,src={artifact_upload},dst=/mgb-artifacts.tar.gz",
                 "--ulimit",
-                f"fsize={max_artifact_bytes}:{max_artifact_bytes}",
+                f"fsize={file_size_bytes}:{file_size_bytes}",
                 "--env",
                 "MGB_ARTIFACT_PATH=/mgb-artifacts.tar.gz",
                 "--log-driver",
