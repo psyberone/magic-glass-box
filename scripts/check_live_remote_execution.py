@@ -26,7 +26,7 @@ from magic_glass_box.execution_operations import ExecutionRecipeAuthority
 from magic_glass_box.execution_provider_cli import load_config
 from magic_glass_box.krab import KrabIdentity
 from magic_glass_box.remote_runner import ArtifactArchiveMaterializer, RemoteRunnerError
-from magic_glass_box.results import WorkspaceResultStore
+from magic_glass_box.results import ResultError, ResultManifest, WorkspaceResultStore
 from magic_glass_box.service import ControlPlane
 from magic_glass_box.service_sidecar import ServiceSidecarSpec
 from magic_glass_box.workspace import GitSnapshotter
@@ -697,12 +697,73 @@ def _assert_evidence(
 
 
 def _assert_quality_artifact(bundle: bytes) -> None:
+    with tempfile.TemporaryDirectory(prefix="mgb15-result-") as raw:
+        result_directory = Path(raw)
+        result_directory.chmod(0o700)
+        try:
+            ArtifactArchiveMaterializer().materialize(
+                bundle,
+                result_directory,
+                max_bytes=1024 * 1024,
+                max_paths=2,
+            )
+            manifest_raw = (result_directory / "manifest.json").read_bytes()
+            manifest_value = json.loads(manifest_raw.decode("utf-8", "strict"))
+            manifest = ResultManifest.from_mapping(manifest_value)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            RemoteRunnerError,
+            ResultError,
+        ) as exc:
+            raise LiveProofError("remote quality artifact is invalid") from exc
+        if (
+            manifest.canonical.encode("utf-8") != manifest_raw
+            or len(manifest.changes) != 1
+        ):
+            raise LiveProofError("remote quality artifact is invalid")
+        change = manifest.changes[0]
+        state = change.after
+        if (
+            change.path != "m15-proof.json"
+            or change.operation != "added"
+            or change.before is not None
+            or state is None
+            or state.kind != "file"
+            or state.mode != 0o644
+            or state.sha256 is None
+            or state.size is None
+        ):
+            raise LiveProofError("remote quality artifact is invalid")
+        blob_path = result_directory / "blobs" / state.sha256
+        expected_paths = {
+            "blobs",
+            f"blobs/{state.sha256}",
+            "manifest.json",
+        }
+        if {
+            path.relative_to(result_directory).as_posix()
+            for path in result_directory.rglob("*")
+        } != expected_paths:
+            raise LiveProofError("remote quality artifact is invalid")
+        try:
+            worker_bundle = blob_path.read_bytes()
+        except OSError as exc:
+            raise LiveProofError("remote quality artifact is invalid") from exc
+        if (
+            len(worker_bundle) != state.size
+            or hashlib.sha256(worker_bundle).hexdigest() != state.sha256
+        ):
+            raise LiveProofError("remote quality artifact is invalid")
+
     with tempfile.TemporaryDirectory(prefix="mgb15-evidence-") as raw:
         destination = Path(raw)
         destination.chmod(0o700)
         try:
             ArtifactArchiveMaterializer().materialize(
-                bundle,
+                worker_bundle,
                 destination,
                 max_bytes=1024 * 1024,
                 max_paths=1,

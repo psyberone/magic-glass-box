@@ -152,11 +152,44 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
 
         def evidence(summary: dict[str, object]) -> dict[str, object]:
             payload = (json.dumps(summary, sort_keys=True) + "\n").encode()
-            output = io.BytesIO()
-            with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            worker_output = io.BytesIO()
+            with tarfile.open(fileobj=worker_output, mode="w:gz") as archive:
                 member = tarfile.TarInfo("m15-proof.json")
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
+            worker_bundle = worker_output.getvalue()
+            digest = hashlib.sha256(worker_bundle).hexdigest()
+            manifest = json.dumps(
+                {
+                    "attempt_id": "att_" + "1" * 32,
+                    "changes": [
+                        {
+                            "after": {
+                                "kind": "file",
+                                "mode": 0o644,
+                                "sha256": digest,
+                                "size": len(worker_bundle),
+                            },
+                            "before": None,
+                            "operation": "added",
+                            "path": "m15-proof.json",
+                        }
+                    ],
+                    "schema_version": 1,
+                    "source_revision": "a" * 40,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                for name, content in (
+                    ("manifest.json", manifest),
+                    (f"blobs/{digest}", worker_bundle),
+                ):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(content)
+                    archive.addfile(member, io.BytesIO(content))
             bundle = output.getvalue()
             return {
                 "artifact_bundle": base64.b64encode(bundle).decode("ascii"),
