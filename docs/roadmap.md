@@ -3566,10 +3566,21 @@ The checkpoint's serial gate passes 1,850 tests at 86% aggregate branch-aware
 coverage. A focused mutation campaign for the shared OpenSSH quoting boundary
 killed 21 of 26 mutants (80.77%); all survivors changed diagnostic text only.
 
-Checkpoint 4 remains: execute the complete M15 job and recovery matrix through
-the appliance, prove durable restart reconciliation without duplication and
-job-to-job isolation, repeat credential/host-mount containment checks, and
-exercise the preferred rootless engine before claiming the M19B exit.
+Checkpoint 4's pre-live harness is implemented. Its first real-job preflight
+found that a controller named volume and the host Docker daemon do not share a
+path namespace: `/var/lib/magic-glass-box` inside the controller was not the
+same bind source on the host. Appliance state is now an operator-private bind
+mounted at one identical absolute source/destination, and inspection rejects
+any mismatch. The retained matrix reuses M15 to cover exact-candidate lost
+response, controller restart before reconciliation, cancellation, unpolled
+watchdog timeout, evidence collection, two-job contamination, worker
+credential/Docker isolation, and unique exact host mounts. It is not yet live
+accepted. After that host-authority proof, the preferred rootless engine still
+remains before claiming the M19B exit.
+
+The checkpoint-4 pre-live candidate passes 1,857 serial tests at 86% aggregate
+branch-aware coverage. Focused mutation of the deployment authority killed 785
+of 874 mutants (89.82%).
 
 - Pin the forced command to `docker exec -i` against one exact controller
   container ID and one fixed runner entrypoint. Ignore caller command text,

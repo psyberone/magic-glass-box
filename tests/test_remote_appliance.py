@@ -161,9 +161,9 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
                 },
                 {
                     "Destination": "/var/lib/magic-glass-box",
-                    "Name": "private-state",
                     "RW": True,
-                    "Type": "volume",
+                    "Source": "/var/lib/magic-glass-box",
+                    "Type": "bind",
                 },
                 {
                     "Destination": "/var/run/docker.sock",
@@ -465,6 +465,11 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         wrong_type[0]["Type"] = "bind"
         unnamed = json.loads(json.dumps(baseline_mounts))
         unnamed[0]["Name"] = ""
+        state_volume = json.loads(json.dumps(baseline_mounts))
+        state_volume[1]["Type"] = "volume"
+        state_volume[1]["Name"] = "private-state"
+        mismatched_state = json.loads(json.dumps(baseline_mounts))
+        mismatched_state[1]["Source"] = "/srv/other-state"
         relative_engine = json.loads(json.dumps(baseline_mounts))
         relative_engine[2]["Source"] = "relative.sock"
         duplicate = json.loads(json.dumps(baseline_mounts))
@@ -476,11 +481,13 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         socket_volume = json.loads(json.dumps(baseline_mounts))
         socket_volume[2]["Type"] = "volume"
         numeric_name = json.loads(json.dumps(baseline_mounts))
-        numeric_name[1]["Name"] = 1
+        numeric_name[0]["Name"] = 1
         cases = (
             (self.container_inspection(Path="/bin/sh"), "image policy"),
             (self.container_inspection(Mounts=wrong_type), "mount policy"),
             (self.container_inspection(Mounts=unnamed), "mount policy"),
+            (self.container_inspection(Mounts=state_volume), "mount policy"),
+            (self.container_inspection(Mounts=mismatched_state), "mount policy"),
             (self.container_inspection(Mounts=relative_engine), "mount policy"),
             (self.container_inspection(Mounts=duplicate), "mount policy"),
             (self.container_inspection(Mounts=wrong_access), "mount policy"),
@@ -497,6 +504,39 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             ):
                 inspect_controller_deployment(
                     container, self.runner_inspection(), self.rootless_engine()
+                )
+
+    def test_inspection_binds_the_configured_host_visible_state_path(self) -> None:
+        state_directory = "/srv/mgb/private-state"
+        container = self.container_inspection()
+        mounts = container["Mounts"]
+        assert isinstance(mounts, list)
+        mounts[1]["Destination"] = state_directory
+        mounts[1]["Source"] = state_directory
+
+        observed = inspect_controller_deployment(
+            container,
+            self.runner_inspection(),
+            self.rootless_engine(),
+            state_directory=state_directory,
+        )
+
+        self.assertEqual(observed["controller_id"], "9" * 64)
+        for invalid in (
+            "/srv/mgb/other",
+            "relative/state",
+            "/",
+            "/srv/mgb/../private-state",
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(RemoteApplianceError, "mount policy"),
+            ):
+                inspect_controller_deployment(
+                    container,
+                    self.runner_inspection(),
+                    self.rootless_engine(),
+                    state_directory=invalid,
                 )
 
     def test_live_inspector_uses_only_fixed_read_operations(self) -> None:

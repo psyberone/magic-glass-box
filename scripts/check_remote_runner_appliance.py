@@ -7,7 +7,9 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
+from pathlib import Path
 
 
 class ProofError(RuntimeError):
@@ -45,7 +47,9 @@ def exact_json(raw: bytes, *, subject: str) -> object:
         raise ProofError(f"{subject} is invalid") from exc
 
 
-def appliance_config(*, controller_image_id: str, state_identity: str) -> bytes:
+def appliance_config(
+    *, controller_image_id: str, state_identity: str, state_directory: Path
+) -> bytes:
     value = {
         "deployment": {
             "accept_host_authority": True,
@@ -74,20 +78,20 @@ def appliance_config(*, controller_image_id: str, state_identity: str) -> bytes:
         },
         "repositories": ["proof/appliance"],
         "schema_version": 2,
-        "state_directory": "/var/lib/magic-glass-box",
+        "state_directory": str(state_directory),
     }
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def initialize_volume(image: str, volume: str, destination: str) -> None:
+def initialize_state_directory(image: str, state_directory: Path) -> None:
     program = (
         "import os; "
-        f"os.chown('{destination}',65532,65532); "
-        f"os.chmod('{destination}',0o700); "
-        f"fd=os.open('{destination}/.initialized',"
+        "os.chown('/state',65532,65532); "
+        "os.chmod('/state',0o700); "
+        "fd=os.open('/state/.initialized',"
         "os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); "
         "os.close(fd); "
-        f"os.chown('{destination}/.initialized',65532,65532)"
+        "os.chown('/state/.initialized',65532,65532)"
     )
     docker(
         [
@@ -100,7 +104,7 @@ def initialize_volume(image: str, volume: str, destination: str) -> None:
             "--entrypoint",
             "/usr/local/bin/python",
             "--mount",
-            f"type=volume,src={volume},dst={destination}",
+            f"type=bind,src={state_directory},dst=/state",
             image,
             "-c",
             program,
@@ -143,7 +147,10 @@ def prove(image: str) -> dict[str, object]:
     suffix = secrets.token_hex(8)
     container = f"mgb-appliance-proof-{suffix}"
     config_volume = f"mgb-appliance-config-{suffix}"
-    state_volume = f"mgb-appliance-state-{suffix}"
+    state_directory = Path(
+        tempfile.mkdtemp(prefix=f"mgb-appliance-state-{suffix}-")
+    ).resolve()
+    state_directory.chmod(0o700)
     created = False
     volumes: list[str] = []
     try:
@@ -166,10 +173,9 @@ def prove(image: str) -> dict[str, object]:
         ):
             raise ProofError("controller image policy is invalid")
 
-        for volume in (config_volume, state_volume):
-            docker(["volume", "create", volume])
-            volumes.append(volume)
-        initialize_volume(image, state_volume, "/state")
+        docker(["volume", "create", config_volume])
+        volumes.append(config_volume)
+        initialize_state_directory(image, state_directory)
         docker(
             [
                 "create",
@@ -199,7 +205,7 @@ def prove(image: str) -> dict[str, object]:
                 "--mount",
                 f"type=volume,src={config_volume},dst=/etc/magic-glass-box,readonly",
                 "--mount",
-                f"type=volume,src={state_volume},dst=/var/lib/magic-glass-box",
+                f"type=bind,src={state_directory},dst={state_directory}",
                 "--mount",
                 "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
                 image,
@@ -235,6 +241,7 @@ def prove(image: str) -> dict[str, object]:
             appliance_config(
                 controller_image_id=controller_image_id,
                 state_identity=state_identity,
+                state_directory=state_directory,
             ),
         )
         docker(["start", container])
@@ -321,6 +328,30 @@ def prove(image: str) -> dict[str, object]:
                 check=False,
                 timeout=30,
             )
+        if state_directory.exists():
+            subprocess.run(  # noqa: S603 - exact proof-owned state only.
+                [
+                    docker_executable(),
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--network",
+                    "none",
+                    "--entrypoint",
+                    "/usr/local/bin/python",
+                    "--mount",
+                    f"type=bind,src={state_directory},dst=/state",
+                    image,
+                    "-c",
+                    "import os; os.unlink('/state/.initialized')",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=30,
+            )
+            state_directory.rmdir()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

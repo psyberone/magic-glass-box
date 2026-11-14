@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -21,6 +22,8 @@ from pathlib import Path
 MAX_EVIDENCE_BYTES = 1024 * 1024
 MAX_PROC_NET_BYTES = 64 * 1024
 MAX_TEST_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_ISOLATION_SCAN_BYTES = 64 * 1024 * 1024
+MAX_ISOLATION_SCAN_PATHS = 200_000
 PROCESS_STOP_SECONDS = 5
 WORKSPACE = Path("/workspace")
 ARTIFACT_ENV = "MGB_ARTIFACT_PATH"
@@ -60,6 +63,7 @@ TEST_MODULES = (
     "tests.test_remote_runner",
 )
 TEST_COUNT_RE = re.compile(r"^Ran ([0-9]+) tests? in [0-9.]+s$", re.MULTILINE)
+ISOLATION_TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ProofError(RuntimeError):
@@ -110,7 +114,11 @@ def assert_loopback_routes(ipv4_document: str, ipv6_document: str) -> None:
         raise ProofError("unexpected network route is available")
 
 
-def evidence_archive(summary: Mapping[str, object]) -> bytes:
+def evidence_archive(
+    summary: Mapping[str, object], *, filename: str = "m15-proof.json"
+) -> bytes:
+    if filename not in {"m15-proof.json", "m19b-isolation.json"}:
+        raise ProofError("proof evidence filename is invalid")
     payload = (
         json.dumps(summary, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         + "\n"
@@ -122,7 +130,7 @@ def evidence_archive(summary: Mapping[str, object]) -> bytes:
             fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT
         ) as archive,
     ):
-        member = tarfile.TarInfo("m15-proof.json")
+        member = tarfile.TarInfo(filename)
         member.size = len(payload)
         member.mode = 0o644
         member.uid = 0
@@ -303,7 +311,7 @@ def _write_artifact(destination: Path, content: bytes) -> None:
             os.close(descriptor)
 
 
-def _run_proof() -> int:
+def _worker_boundary() -> dict[str, object]:
     if os.geteuid() == 0:
         raise ProofError("proof image must run without root authority")
     try:
@@ -329,6 +337,126 @@ def _run_proof() -> int:
     )
     _assert_unwritable(WORKSPACE, ".mgb-m15-write-probe")
     _assert_unwritable(Path("/etc"), ".mgb-m15-write-probe")
+    return {
+        "docker_authority": "absent",
+        "network_interfaces": list(interfaces),
+        "network_routes": "loopback-only",
+        "root_filesystem": "read-only",
+        "runtime_user": "non-root",
+        "workspace": "read-only",
+    }
+
+
+def _artifact_destination() -> Path:
+    artifact_value = os.environ.get(ARTIFACT_ENV)
+    if artifact_value != "/mgb-artifacts.tar.gz":
+        raise ProofError("artifact upload authority is invalid")
+    destination = Path(artifact_value)
+    try:
+        info = destination.lstat()
+    except OSError as exc:
+        raise ProofError("artifact upload is unavailable") from exc
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size != 0
+    ):
+        raise ProofError("artifact upload is not fresh")
+    return destination
+
+
+def _workspace_contains(workspace: Path, needle: bytes) -> bool:
+    paths = 0
+    scanned = 0
+    for root, directories, filenames in os.walk(workspace, followlinks=False):
+        directories.sort()
+        filenames.sort()
+        for name in filenames:
+            paths += 1
+            if paths > MAX_ISOLATION_SCAN_PATHS:
+                raise ProofError("candidate workspace isolation scan is oversized")
+            path = Path(root) / name
+            try:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ProofError("candidate workspace isolation scan is invalid")
+                scanned += info.st_size
+                if scanned > MAX_ISOLATION_SCAN_BYTES:
+                    raise ProofError("candidate workspace isolation scan is oversized")
+                with path.open("rb") as source:
+                    previous = b""
+                    while chunk := source.read(64 * 1024):
+                        combined = previous + chunk
+                        if needle in combined:
+                            return True
+                        previous = combined[-(len(needle) - 1) :]
+            except ProofError:
+                raise
+            except OSError as exc:
+                raise ProofError("candidate workspace isolation scan failed") from exc
+    return False
+
+
+def isolation_evidence(
+    mode: str,
+    token: str,
+    *,
+    boundary: Mapping[str, object],
+    workspace: Path,
+    scratch: Path,
+) -> dict[str, object]:
+    if (
+        mode not in {"seed", "check"}
+        or not isinstance(token, str)
+        or ISOLATION_TOKEN_RE.fullmatch(token) is None
+        or not isinstance(boundary, Mapping)
+        or set(boundary)
+        != {
+            "docker_authority",
+            "network_interfaces",
+            "network_routes",
+            "root_filesystem",
+            "runtime_user",
+            "workspace",
+        }
+        or not isinstance(workspace, Path)
+        or not isinstance(scratch, Path)
+    ):
+        raise ProofError("job isolation request is invalid")
+    needle = token.encode("ascii")
+    if _workspace_contains(workspace, needle):
+        raise ProofError("candidate workspace contains cross-job state")
+    marker = scratch / f"mgb-m19b-isolation-{token}"
+    if marker.exists() or marker.is_symlink():
+        raise ProofError("job scratch contains cross-job state")
+    if mode == "seed":
+        descriptor = -1
+        try:
+            descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            written = os.write(descriptor, needle)
+            if written != len(needle):
+                raise OSError("short isolation marker write")
+            os.fsync(descriptor)
+        except OSError as exc:
+            raise ProofError("job isolation marker could not be written") from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    return {
+        "boundary": dict(boundary),
+        "candidate_token_absent": True,
+        "phase": "seeded" if mode == "seed" else "isolated",
+        "schema_version": 1,
+        "scratch_token_absent_before": True,
+        "status": "passed",
+        "token_sha256": hashlib.sha256(needle).hexdigest(),
+    }
+
+
+def _run_proof() -> int:
+    boundary = _worker_boundary()
 
     home = Path("/tmp/mgb-home")  # noqa: S108 - the runner supplies bounded tmpfs.
     home.mkdir(mode=0o700, exist_ok=True)
@@ -358,28 +486,35 @@ def _run_proof() -> int:
     if returncode != 0:
         raise ProofError("focused M15 test suite failed")
     test_count = test_count_from_output(stdout, stderr)
-    artifact_value = os.environ.get(ARTIFACT_ENV)
-    if artifact_value != "/mgb-artifacts.tar.gz":
-        raise ProofError("artifact upload authority is invalid")
+    artifact = _artifact_destination()
     python_version = (
         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
     summary: dict[str, object] = {
-        "boundary": {
-            "docker_authority": "absent",
-            "network_interfaces": list(interfaces),
-            "network_routes": "loopback-only",
-            "root_filesystem": "read-only",
-            "runtime_user": "non-root",
-            "workspace": "read-only",
-        },
+        "boundary": boundary,
         "python": python_version,
         "schema_version": 1,
         "status": "passed",
         "test_count": test_count,
         "test_modules": list(TEST_MODULES),
     }
-    _write_artifact(Path(artifact_value), evidence_archive(summary))
+    _write_artifact(artifact, evidence_archive(summary))
+    print(json.dumps(summary, sort_keys=True, separators=(",", ":")), flush=True)
+    return 0
+
+
+def _isolation_proof(mode: str, token: str) -> int:
+    summary = isolation_evidence(
+        mode,
+        token,
+        boundary=_worker_boundary(),
+        workspace=WORKSPACE,
+        scratch=Path("/tmp"),  # noqa: S108 - the runner supplies bounded tmpfs.
+    )
+    _write_artifact(
+        _artifact_destination(),
+        evidence_archive(summary, filename="m19b-isolation.json"),
+    )
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")), flush=True)
     return 0
 
@@ -404,6 +539,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_proof()
         if arguments == ("cancel",):
             return _cancel_proof()
+        if len(arguments) == 2 and arguments[0] == "isolation-seed":
+            return _isolation_proof("seed", arguments[1])
+        if len(arguments) == 2 and arguments[0] == "isolation-check":
+            return _isolation_proof("check", arguments[1])
         raise ProofError("expected exactly one proof mode")
     except ProofError as exc:
         print(f"m15-remote-proof: {exc}", file=sys.stderr)

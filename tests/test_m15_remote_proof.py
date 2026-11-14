@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unittest
 from errno import EACCES, EEXIST
@@ -96,6 +97,62 @@ class M15RemoteProofImageTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(extracted.read().decode("utf-8", "strict")), summary
             )
+
+    def test_disposable_job_isolation_probe_detects_cross_job_state(self) -> None:
+        proof = load_proof_module()
+        token = "a" * 64
+        boundary = {
+            "docker_authority": "absent",
+            "network_interfaces": ["lo"],
+            "network_routes": "loopback-only",
+            "root_filesystem": "read-only",
+            "runtime_user": "non-root",
+            "workspace": "read-only",
+        }
+        with (
+            tempfile.TemporaryDirectory() as workspace_raw,
+            tempfile.TemporaryDirectory() as first_scratch_raw,
+            tempfile.TemporaryDirectory() as second_scratch_raw,
+        ):
+            workspace = Path(workspace_raw)
+            first_scratch = Path(first_scratch_raw)
+            second_scratch = Path(second_scratch_raw)
+            (workspace / "source.txt").write_text("candidate\n", encoding="utf-8")
+
+            seeded = proof.isolation_evidence(
+                "seed",
+                token,
+                boundary=boundary,
+                workspace=workspace,
+                scratch=first_scratch,
+            )
+            isolated = proof.isolation_evidence(
+                "check",
+                token,
+                boundary=boundary,
+                workspace=workspace,
+                scratch=second_scratch,
+            )
+
+            self.assertEqual(seeded["phase"], "seeded")
+            self.assertEqual(isolated["phase"], "isolated")
+            self.assertNotIn(token, json.dumps(seeded))
+            archive = proof.evidence_archive(isolated, filename="m19b-isolation.json")
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+                self.assertEqual(
+                    [member.name for member in bundle.getmembers()],
+                    ["m19b-isolation.json"],
+                )
+
+            (workspace / "leak.txt").write_text(token, encoding="ascii")
+            with self.assertRaisesRegex(proof.ProofError, "candidate workspace"):
+                proof.isolation_evidence(
+                    "check",
+                    token,
+                    boundary=boundary,
+                    workspace=workspace,
+                    scratch=Path(second_scratch_raw),
+                )
 
     def test_test_command_is_fixed_to_the_m15_slice(self) -> None:
         proof = load_proof_module()

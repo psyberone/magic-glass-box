@@ -171,6 +171,14 @@ removes the key, backup, controller, volumes, and ephemeral private key. It
 retains the pinned remote image. Passing this boundary proof does not replace
 the still-required full appliance job/recovery/isolation matrix.
 
+The full matrix harness is `scripts/check_live_remote_appliance_execution.py`.
+It requires locally built, uniquely tagged controller and M15 proof images and
+an explicit confirmation. It reuses this document's exact-candidate M15 path,
+restarts the controller between a lost submit response and reconciliation,
+then exercises cancellation, watchdog timeout, two-job isolation, evidence,
+and host-side mount/credential inspection. The harness is implemented; its
+first accepted live invocation is still pending.
+
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret
 credential identity:

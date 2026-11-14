@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,15 @@ QUALITY_EVIDENCE_FIELDS = {
     "test_count",
     "test_modules",
 }
+ISOLATION_EVIDENCE_FIELDS = {
+    "boundary",
+    "candidate_token_absent",
+    "phase",
+    "schema_version",
+    "scratch_token_absent_before",
+    "status",
+    "token_sha256",
+}
 QUALITY_NETWORK_INTERFACES = {
     "erspan0",
     "gre0",
@@ -97,6 +106,28 @@ PYTHON_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 
 class LiveProofError(RuntimeError):
     pass
+
+
+def appliance_matrix_authority(args: argparse.Namespace) -> dict[str, Any] | None:
+    names = (
+        "timeout_recipe_sha256",
+        "isolation_seed_recipe_sha256",
+        "isolation_check_recipe_sha256",
+        "isolation_token",
+    )
+    values = {name: getattr(args, name, None) for name in names}
+    if all(value is None for value in values.values()):
+        return None
+    wait = getattr(args, "timeout_wait_seconds", None)
+    if (
+        any(not isinstance(value, str) for value in values.values())
+        or any(SHA256_RE.fullmatch(value) is None for value in values.values())
+        or isinstance(wait, bool)
+        or not isinstance(wait, (int, float))
+        or not 10 <= float(wait) <= 120
+    ):
+        raise LiveProofError("appliance matrix authority is invalid")
+    return {**values, "timeout_wait_seconds": float(wait)}
 
 
 def _exact_object(value: object, fields: set[str], subject: str) -> dict[str, Any]:
@@ -481,7 +512,7 @@ def _build_authority(
             "response_bytes": 4194304,
             "timeout_ms": 30000,
             "max_concurrency": 1,
-            "max_requests_per_minute": 60,
+            "max_requests_per_minute": 600,
         }
     )
     spec_path = proof_root / "execution-sidecar.json"
@@ -521,7 +552,7 @@ def _start_provider(
                 "--socket-path",
                 str(socket_path),
                 "--max-invocations",
-                "64",
+                "512",
             ],
             cwd=repository,
             env=environment,
@@ -624,7 +655,11 @@ def _submit(
 
 
 def _assert_evidence(
-    result: Mapping[str, Any], *, expected_state: str, expect_artifact: bool
+    result: Mapping[str, Any],
+    *,
+    expected_state: str,
+    expect_artifact: bool,
+    artifact_validator: Callable[[bytes], None] | None = None,
 ) -> dict[str, Any]:
     execution = result.get("execution")
     if not isinstance(execution, dict) or execution.get("state") != expected_state:
@@ -653,7 +688,7 @@ def _assert_evidence(
     ):
         raise LiveProofError("remote evidence artifact identity is inconsistent")
     if expect_artifact:
-        _assert_quality_artifact(raw_bundle)
+        (artifact_validator or _assert_quality_artifact)(raw_bundle)
     return dict(execution)
 
 
@@ -684,10 +719,7 @@ def _assert_quality_artifact(bundle: bytes) -> None:
     evidence = _exact_object(
         document, QUALITY_EVIDENCE_FIELDS, "remote quality artifact"
     )
-    boundary = _exact_object(
-        evidence["boundary"], QUALITY_BOUNDARY_FIELDS, "remote quality artifact"
-    )
-    interfaces = boundary["network_interfaces"]
+    _assert_worker_boundary(evidence["boundary"], subject="remote quality artifact")
     if (
         isinstance(evidence["schema_version"], bool)
         or evidence["schema_version"] != 1
@@ -698,7 +730,15 @@ def _assert_quality_artifact(bundle: bytes) -> None:
         or evidence["test_count"] < len(QUALITY_TEST_MODULES)
         or not isinstance(evidence["python"], str)
         or PYTHON_VERSION_RE.fullmatch(evidence["python"]) is None
-        or not isinstance(interfaces, list)
+    ):
+        raise LiveProofError("remote quality artifact is invalid")
+
+
+def _assert_worker_boundary(value: object, *, subject: str) -> None:
+    boundary = _exact_object(value, QUALITY_BOUNDARY_FIELDS, subject)
+    interfaces = boundary["network_interfaces"]
+    if (
+        not isinstance(interfaces, list)
         or not interfaces
         or "lo" not in interfaces
         or any(
@@ -707,9 +747,7 @@ def _assert_quality_artifact(bundle: bytes) -> None:
             for interface in interfaces
         )
         or len(interfaces) != len(set(interfaces))
-        or {
-            key: value for key, value in boundary.items() if key != "network_interfaces"
-        }
+        or {key: item for key, item in boundary.items() if key != "network_interfaces"}
         != {
             "docker_authority": "absent",
             "network_routes": "loopback-only",
@@ -718,7 +756,57 @@ def _assert_quality_artifact(bundle: bytes) -> None:
             "workspace": "read-only",
         }
     ):
-        raise LiveProofError("remote quality artifact is invalid")
+        raise LiveProofError(f"{subject} is invalid")
+
+
+def _assert_isolation_artifact(
+    bundle: bytes,
+    *,
+    expected_phase: str,
+    expected_token_sha256: str,
+) -> None:
+    if (
+        expected_phase not in {"seeded", "isolated"}
+        or SHA256_RE.fullmatch(expected_token_sha256) is None
+    ):
+        raise LiveProofError("remote isolation artifact expectation is invalid")
+    with tempfile.TemporaryDirectory(prefix="mgb19b-isolation-") as raw:
+        destination = Path(raw)
+        destination.chmod(0o700)
+        try:
+            ArtifactArchiveMaterializer().materialize(
+                bundle,
+                destination,
+                max_bytes=1024 * 1024,
+                max_paths=1,
+            )
+        except RemoteRunnerError as exc:
+            raise LiveProofError("remote isolation artifact is invalid") from exc
+        evidence_path = destination / "m19b-isolation.json"
+        try:
+            payload = evidence_path.read_bytes()
+        except OSError as exc:
+            raise LiveProofError("remote isolation artifact is invalid") from exc
+        if not payload or len(payload) > 64 * 1024:
+            raise LiveProofError("remote isolation artifact is invalid")
+    try:
+        document = json.loads(payload.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise LiveProofError("remote isolation artifact is invalid") from exc
+    evidence = _exact_object(
+        document, ISOLATION_EVIDENCE_FIELDS, "remote isolation artifact"
+    )
+    _assert_worker_boundary(evidence["boundary"], subject="remote isolation artifact")
+    if (
+        isinstance(evidence["schema_version"], bool)
+        or evidence["schema_version"] != 1
+        or evidence["status"] != "passed"
+        or evidence["phase"] != expected_phase
+        or evidence["candidate_token_absent"] is not True
+        or evidence["scratch_token_absent_before"] is not True
+        or evidence["token_sha256"] != expected_token_sha256
+    ):
+        raise LiveProofError("remote isolation artifact is invalid")
 
 
 def _proof_report(
@@ -799,7 +887,11 @@ def _proof_report(
     }
 
 
-def run_proof(args: argparse.Namespace) -> dict[str, Any]:
+def run_proof(
+    args: argparse.Namespace,
+    *,
+    after_submit_uncertain: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     if args.confirmation != "I_UNDERSTAND_THIS_USES_FORGE":
         raise LiveProofError("live Forge proof requires the explicit confirmation")
     if PROOF_ID_RE.fullmatch(args.proof_id) is None:
@@ -809,6 +901,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, Any]:
     for digest in (args.quality_recipe_sha256, args.cancel_recipe_sha256):
         if SHA256_RE.fullmatch(digest) is None:
             raise LiveProofError("recipe digest is invalid")
+    matrix = appliance_matrix_authority(args)
     repository = args.repository.expanduser().resolve(strict=True)
     proof_root = args.proof_root.expanduser().absolute()
     if proof_root.exists() or proof_root.is_symlink():
@@ -839,6 +932,20 @@ def run_proof(args: argparse.Namespace) -> dict[str, Any]:
             "image_id": args.image_id,
         }
     )
+    matrix_recipes: dict[str, ExecutionRecipeAuthority] = {}
+    if matrix is not None:
+        for recipe_id, field in (
+            ("timeout-proof", "timeout_recipe_sha256"),
+            ("isolation-seed", "isolation_seed_recipe_sha256"),
+            ("isolation-check", "isolation_check_recipe_sha256"),
+        ):
+            matrix_recipes[recipe_id] = ExecutionRecipeAuthority.from_mapping(
+                {
+                    "recipe_id": recipe_id,
+                    "recipe_sha256": matrix[field],
+                    "image_id": args.image_id,
+                }
+            )
     process: subprocess.Popen[bytes] | None = None
     streams: tuple[Any, Any] = ()
     with tempfile.TemporaryDirectory(prefix="mgb15-") as socket_directory:
@@ -872,6 +979,8 @@ def run_proof(args: argparse.Namespace) -> dict[str, Any]:
             )
             if uncertain["state"] != "uncertain" or not marker.is_file():
                 raise LiveProofError("submit response was not discarded after dispatch")
+            if after_submit_uncertain is not None:
+                after_submit_uncertain()
             quality = control.reconcile_service_operation(
                 quality["id"],
                 owner_id=OWNER_ID,
@@ -928,6 +1037,121 @@ def run_proof(args: argparse.Namespace) -> dict[str, Any]:
             if cancel_operation["state"] != "succeeded":
                 raise LiveProofError("cancellation operation did not succeed")
 
+            matrix_report: dict[str, Any] | None = None
+            if matrix is not None:
+                timeout_submission = _submit(
+                    control,
+                    candidate["id"],
+                    matrix_recipes["timeout-proof"],
+                    f"{args.proof_id}-timeout",
+                )
+                timeout_submission = control.execute_service_operation(
+                    timeout_submission["id"],
+                    owner_id=OWNER_ID,
+                    expected_version=timeout_submission["version"],
+                )
+                timeout_started = success_result(timeout_submission)
+                if timeout_started["state"] not in {"queued", "running"}:
+                    raise LiveProofError("timeout recipe was not active")
+                time.sleep(matrix["timeout_wait_seconds"])
+                timeout_execution, timeout_inspects = _wait_terminal(
+                    control,
+                    timeout_submission["id"],
+                    prefix=f"{args.proof_id}-timeout-inspect",
+                    timeout=60,
+                )
+                if timeout_execution["state"] != "failed" or timeout_execution.get(
+                    "exit_code"
+                ) in {None, 0}:
+                    raise LiveProofError("remote watchdog timeout was not enforced")
+                timeout_collect, timeout_evidence = _followup(
+                    control,
+                    timeout_submission["id"],
+                    action="collect",
+                    request_key=f"{args.proof_id}-timeout-evidence",
+                )
+                _assert_evidence(
+                    timeout_evidence,
+                    expected_state="failed",
+                    expect_artifact=False,
+                )
+
+                isolation_reports: dict[str, dict[str, Any]] = {}
+                token_sha256 = hashlib.sha256(
+                    matrix["isolation_token"].encode("ascii")
+                ).hexdigest()
+                for recipe_id, phase in (
+                    ("isolation-seed", "seeded"),
+                    ("isolation-check", "isolated"),
+                ):
+                    submission = _submit(
+                        control,
+                        candidate["id"],
+                        matrix_recipes[recipe_id],
+                        f"{args.proof_id}-{recipe_id}",
+                    )
+                    submission = control.execute_service_operation(
+                        submission["id"],
+                        owner_id=OWNER_ID,
+                        expected_version=submission["version"],
+                    )
+                    execution, inspect_ids = _wait_terminal(
+                        control,
+                        submission["id"],
+                        prefix=f"{args.proof_id}-{recipe_id}-inspect",
+                    )
+                    if execution["state"] != "succeeded":
+                        raise LiveProofError("remote job isolation proof failed")
+                    collect, evidence = _followup(
+                        control,
+                        submission["id"],
+                        action="collect",
+                        request_key=f"{args.proof_id}-{recipe_id}-evidence",
+                    )
+                    _assert_evidence(
+                        evidence,
+                        expected_state="succeeded",
+                        expect_artifact=True,
+                        artifact_validator=lambda bundle, expected=phase: (
+                            _assert_isolation_artifact(
+                                bundle,
+                                expected_phase=expected,
+                                expected_token_sha256=token_sha256,
+                            )
+                        ),
+                    )
+                    isolation_reports[phase] = {
+                        "artifact_count": success_result(collect)["artifact_count"],
+                        "collect_operation_id": collect["id"],
+                        "execution_id": execution["execution_id"],
+                        "inspect_operation_ids": inspect_ids,
+                        "state": execution["state"],
+                    }
+                if (
+                    isolation_reports["seeded"]["execution_id"]
+                    == isolation_reports["isolated"]["execution_id"]
+                ):
+                    raise LiveProofError("job isolation reused one execution identity")
+                matrix_report = {
+                    "controller_restarted_before_reconcile": (
+                        after_submit_uncertain is not None
+                    ),
+                    "isolation": {
+                        **isolation_reports,
+                        "token_sha256": token_sha256,
+                    },
+                    "timeout": {
+                        "collect_operation_id": timeout_collect["id"],
+                        "execution_id": timeout_execution["execution_id"],
+                        "exit_code": timeout_execution["exit_code"],
+                        "inspect_operation_ids": timeout_inspects,
+                        "state": timeout_execution["state"],
+                        "watchdog_without_polling_seconds": matrix[
+                            "timeout_wait_seconds"
+                        ],
+                    },
+                }
+
             identity_path = Path(provider_config["identity_file"])
             known_hosts_path = Path(provider_config["known_hosts_file"])
             forbidden = {
@@ -974,6 +1198,15 @@ def run_proof(args: argparse.Namespace) -> dict[str, Any]:
                 cancel_collect=cancel_collect,
                 inspect_operations=inspect_ids,
             )
+            if matrix_report is not None:
+                report["appliance_matrix"] = matrix_report
+                report["recipes"].update(
+                    {
+                        name: recipe.to_dict()
+                        for name, recipe in sorted(matrix_recipes.items())
+                    }
+                )
+                report["schema_version"] = 2
             report_path = proof_root / "report.json"
             write_private_json(report_path, report)
             report_found = scan_forbidden((report_path,), forbidden)
@@ -1003,6 +1236,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--quality-recipe-sha256", required=True)
     parser.add_argument("--cancel-recipe-sha256", required=True)
+    parser.add_argument("--timeout-recipe-sha256")
+    parser.add_argument("--isolation-seed-recipe-sha256")
+    parser.add_argument("--isolation-check-recipe-sha256")
+    parser.add_argument("--isolation-token")
+    parser.add_argument("--timeout-wait-seconds", type=float, default=15.0)
     parser.add_argument(
         "--confirmation",
         required=True,

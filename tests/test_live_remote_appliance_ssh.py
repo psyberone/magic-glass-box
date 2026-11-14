@@ -158,6 +158,7 @@ class M19BForcedSSHProofTests(unittest.TestCase):
                 controller_image_id=image_id,
                 state_identity=state_identity,
                 socket_group=992,
+                state_directory="/srv/mgb/proof-12345678",
             )
         )
 
@@ -176,6 +177,7 @@ class M19BForcedSSHProofTests(unittest.TestCase):
             },
         )
         self.assertEqual(config["repositories"], ["proof/appliance"])
+        self.assertEqual(config["state_directory"], "/srv/mgb/proof-12345678")
         self.assertNotIn("socket_group", config)
 
         runner_identity = {
@@ -227,7 +229,7 @@ class M19BForcedSSHProofTests(unittest.TestCase):
         names = proof.remote_names("proof-12345678")
         self.assertEqual(names.container, "mgb-m19b3-proof-12345678")
         self.assertEqual(names.config_volume, names.container + "-config")
-        self.assertEqual(names.state_volume, names.container + "-state")
+        self.assertEqual(names.state_directory_leaf, names.container + "-state")
         with self.assertRaises(proof.ProofError):
             proof.remote_names("../../escape")
 
@@ -235,6 +237,7 @@ class M19BForcedSSHProofTests(unittest.TestCase):
             names=names,
             image="magic-glass-box/remote-runner:m19b-dev",
             socket_group=992,
+            state_directory="/srv/mgb/proof-12345678",
         )
         self.assertEqual(
             command[:4], ["/usr/bin/docker", "create", "--name", names.container]
@@ -242,6 +245,10 @@ class M19BForcedSSHProofTests(unittest.TestCase):
         self.assertEqual(command[command.index("--group-add") + 1], "992")
         self.assertIn(
             "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
+            command,
+        )
+        self.assertIn(
+            "type=bind,src=/srv/mgb/proof-12345678,dst=/srv/mgb/proof-12345678",
             command,
         )
         self.assertNotIn("exec", command)

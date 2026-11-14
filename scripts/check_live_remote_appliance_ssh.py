@@ -15,7 +15,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from magic_glass_box.domain import canonical_json
 from magic_glass_box.execution_provider import ExecutionJobSpec
@@ -38,7 +38,7 @@ IMAGE_REFERENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
-MARKER_RE = re.compile(r"^mgb-m19b3-[a-z0-9][a-z0-9-]{7,31}$")
+MARKER_RE = re.compile(r"^mgb-m19b[34]-[a-z0-9][a-z0-9-]{7,31}$")
 EXPIRY_RE = re.compile(r"^[0-9]{14}Z$")
 PUBLIC_KEY_RE = re.compile(r"^[A-Za-z0-9+/]+={0,3}$")
 RUNNER_ENTRYPOINT = "/usr/local/bin/magic-glass-box-remote-runner"
@@ -62,7 +62,7 @@ class SSHTarget:
 class RemoteNames:
     container: str
     config_volume: str
-    state_volume: str
+    state_directory_leaf: str
     marker: str
     backup: str
 
@@ -234,14 +234,24 @@ def dedicated_ssh_command(
 
 
 def appliance_config(
-    *, controller_image_id: str, state_identity: str, socket_group: int
+    *,
+    controller_image_id: str,
+    state_identity: str,
+    socket_group: int,
+    state_directory: str,
 ) -> bytes:
+    state_path = PurePosixPath(state_directory)
     if (
         IMAGE_ID_RE.fullmatch(controller_image_id) is None
         or SHA256_RE.fullmatch(state_identity) is None
         or isinstance(socket_group, bool)
         or not isinstance(socket_group, int)
         or not 0 <= socket_group <= 2**31 - 1
+        or not state_path.is_absolute()
+        or state_path.as_posix() != state_directory
+        or state_directory == "/"
+        or len(state_directory.encode("utf-8")) > 4096
+        or any(mark in state_directory for mark in (",", "\x00", "\r", "\n"))
     ):
         raise ProofError("appliance configuration authority is invalid")
     value = {
@@ -272,7 +282,7 @@ def appliance_config(
         },
         "repositories": ["proof/appliance"],
         "schema_version": 2,
-        "state_directory": "/var/lib/magic-glass-box",
+        "state_directory": state_directory,
     }
     return (canonical_json(value) + "\n").encode("utf-8")
 
@@ -337,17 +347,37 @@ def forced_probe_request(
     return canonical_json(request).encode("utf-8")
 
 
-def remote_names(proof_id: str) -> RemoteNames:
-    if PROOF_ID_RE.fullmatch(proof_id) is None:
+def remote_names(proof_id: str, *, checkpoint: int = 3) -> RemoteNames:
+    if PROOF_ID_RE.fullmatch(proof_id) is None or checkpoint not in {3, 4}:
         raise ProofError("proof identity is invalid")
-    stem = f"mgb-m19b3-{proof_id}"
+    stem = f"mgb-m19b{checkpoint}-{proof_id}"
     return RemoteNames(
         container=stem,
         config_volume=f"{stem}-config",
-        state_volume=f"{stem}-state",
+        state_directory_leaf=f"{stem}-state",
         marker=stem,
         backup=f"authorized_keys.{stem}.backup",
     )
+
+
+def remote_state_directory(remote_home: str, names: RemoteNames) -> str:
+    home = PurePosixPath(remote_home)
+    if (
+        not home.is_absolute()
+        or home.as_posix() != remote_home
+        or remote_home == "/"
+        or len(remote_home.encode("utf-8")) > 2048
+        or any(mark in remote_home for mark in (",", "\x00", "\r", "\n"))
+    ):
+        raise ProofError("remote home directory is invalid")
+    return (
+        home
+        / ".local"
+        / "state"
+        / "magic-glass-box"
+        / "remote-appliance-proofs"
+        / names.state_directory_leaf
+    ).as_posix()
 
 
 def _environment(*, home: Path) -> dict[str, str]:
@@ -455,7 +485,12 @@ def _one_line(result: BoundedCommandResult, *, subject: str) -> str:
     return value
 
 
-def _initialize_volume(admin: RemoteAdmin, image: str, volume: str) -> None:
+def _initialize_state_directory(
+    admin: RemoteAdmin, image: str, state_directory: str
+) -> None:
+    parent = PurePosixPath(state_directory).parent.as_posix()
+    admin.run(["/usr/bin/mkdir", "-p", parent])
+    admin.run(["/usr/bin/mkdir", state_directory])
     program = (
         "import os; "
         "os.chown('/state',65532,65532); os.chmod('/state',0o700); "
@@ -474,13 +509,49 @@ def _initialize_volume(admin: RemoteAdmin, image: str, volume: str) -> None:
             "--entrypoint",
             "/usr/local/bin/python",
             "--mount",
-            f"type=volume,src={volume},dst=/state",
+            f"type=bind,src={state_directory},dst=/state",
             image,
             "-c",
             program,
         ],
         timeout=120,
     )
+
+
+def _remove_state_directory(
+    admin: RemoteAdmin, image: str, state_directory: str
+) -> None:
+    program = (
+        "import os,shutil; "
+        "[(shutil.rmtree('/state/'+name) if "
+        "os.path.isdir('/state/'+name) and not os.path.islink('/state/'+name) "
+        "else os.unlink('/state/'+name)) for name in os.listdir('/state')]"
+    )
+    result = admin.run(
+        [
+            REMOTE_DOCKER,
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/usr/local/bin/python",
+            "--mount",
+            f"type=bind,src={state_directory},dst=/state",
+            image,
+            "-c",
+            program,
+        ],
+        timeout=120,
+        allow_failure=True,
+    )
+    if result.returncode != 0:
+        raise ProofError("proof state cleanup failed")
+    removed = admin.run(["/usr/bin/rmdir", state_directory], allow_failure=True)
+    if removed.returncode != 0:
+        raise ProofError("proof state cleanup failed")
 
 
 def _write_config_volume(
@@ -517,7 +588,7 @@ def _write_config_volume(
 
 
 def _create_controller_arguments(
-    *, names: RemoteNames, image: str, socket_group: int
+    *, names: RemoteNames, image: str, socket_group: int, state_directory: str
 ) -> list[str]:
     return [
         REMOTE_DOCKER,
@@ -548,7 +619,7 @@ def _create_controller_arguments(
         "--mount",
         f"type=volume,src={names.config_volume},dst=/etc/magic-glass-box,readonly",
         "--mount",
-        f"type=volume,src={names.state_volume},dst=/var/lib/magic-glass-box",
+        f"type=bind,src={state_directory},dst={state_directory}",
         "--mount",
         "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
         image,
@@ -688,20 +759,24 @@ def _stream_image(
             raise ProofError("controller image archive cleanup failed") from exc
 
 
-def _assert_remote_names_clear(admin: RemoteAdmin, names: RemoteNames) -> None:
+def _assert_remote_names_clear(
+    admin: RemoteAdmin, names: RemoteNames, *, state_directory: str
+) -> None:
     container = admin.run(
         [REMOTE_DOCKER, "container", "inspect", names.container],
         allow_failure=True,
     )
     if container.returncode == 0:
         raise ProofError("proof controller name is already in use")
-    for volume in (names.config_volume, names.state_volume):
-        observed = admin.run(
-            [REMOTE_DOCKER, "volume", "inspect", volume],
-            allow_failure=True,
-        )
-        if observed.returncode == 0:
-            raise ProofError("proof volume name is already in use")
+    observed = admin.run(
+        [REMOTE_DOCKER, "volume", "inspect", names.config_volume],
+        allow_failure=True,
+    )
+    if observed.returncode == 0:
+        raise ProofError("proof volume name is already in use")
+    state = admin.run(["/usr/bin/test", "!", "-e", state_directory], allow_failure=True)
+    if state.returncode != 0:
+        raise ProofError("proof state directory is already in use")
 
 
 def _probe(
@@ -789,6 +864,11 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
     )
     if host_runner.returncode == 0:
         raise ProofError("host-installed MGB runner is still present")
+    remote_home = _one_line(
+        admin.run(["/usr/bin/printenv", "HOME"]),
+        subject="remote home directory",
+    )
+    state_directory = remote_state_directory(remote_home, names)
 
     local_image_id = _one_line(
         _run(
@@ -835,9 +915,10 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         controller_image_id=remote_image_id,
         state_identity=state_identity,
         socket_group=socket_group,
+        state_directory=state_directory,
     )
 
-    _assert_remote_names_clear(admin, names)
+    _assert_remote_names_clear(admin, names, state_directory=state_directory)
     _assert_key_slot_clear(admin, names)
     remote_names_claimed = True
     key_cleanup_needed = False
@@ -849,10 +930,9 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
     report: dict[str, object] | None = None
     body_error: BaseException | None = None
     try:
-        for volume in (names.config_volume, names.state_volume):
-            volumes.append(volume)
-            admin.run([REMOTE_DOCKER, "volume", "create", volume])
-        _initialize_volume(admin, args.image, names.state_volume)
+        volumes.append(names.config_volume)
+        admin.run([REMOTE_DOCKER, "volume", "create", names.config_volume])
+        _initialize_state_directory(admin, args.image, state_directory)
         _write_config_volume(admin, args.image, names.config_volume, config)
         created = _one_line(
             admin.run(
@@ -860,6 +940,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
                     names=names,
                     image=args.image,
                     socket_group=socket_group,
+                    state_directory=state_directory,
                 )
             ),
             subject="controller creation",
@@ -1031,6 +1112,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
                     names=names,
                     image=args.image,
                     socket_group=socket_group,
+                    state_directory=state_directory,
                 )
             ),
             subject="replacement controller creation",
@@ -1089,6 +1171,15 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
                     cleanup_errors.append("proof volume")
             except BaseException:
                 cleanup_errors.append("proof volume")
+        if remote_names_claimed:
+            try:
+                state_exists = admin.run(
+                    ["/usr/bin/test", "-e", state_directory], allow_failure=True
+                )
+                if state_exists.returncode == 0:
+                    _remove_state_directory(admin, args.image, state_directory)
+            except BaseException:
+                cleanup_errors.append("proof state directory")
         for path in (key_path, public_path):
             try:
                 path.unlink(missing_ok=True)

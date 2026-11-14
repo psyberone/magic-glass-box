@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from .domain import canonical_json
@@ -14,6 +15,7 @@ MIN_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_MEMORY_BYTES = 64 * 1024 * 1024 * 1024
 CONTROLLER_ENTRYPOINT = "/usr/local/bin/magic-glass-box-remote-runner"
 CONTROLLER_CONFIG = "/etc/magic-glass-box/remote-runner.json"
+CONTROLLER_STATE_DIRECTORY = "/var/lib/magic-glass-box"
 CONTROLLER_ARGS = ["controller", "--config", CONTROLLER_CONFIG]
 MAX_CANDIDATE_ARCHIVE_BYTES = 64 * 1024 * 1024
 
@@ -331,8 +333,16 @@ def _assert_controller_runtime(
         raise RemoteApplianceError("controller runtime policy is invalid")
 
 
-def _assert_controller_mounts(value: object) -> None:
+def _assert_controller_mounts(value: object, *, state_directory: object) -> None:
     if not isinstance(value, list) or len(value) != 3:
+        raise RemoteApplianceError("controller mount policy is invalid")
+    if (
+        not isinstance(state_directory, str)
+        or not state_directory.startswith("/")
+        or state_directory == "/"
+        or PurePosixPath(state_directory).as_posix() != state_directory
+        or ".." in PurePosixPath(state_directory).parts
+    ):
         raise RemoteApplianceError("controller mount policy is invalid")
     mounts: dict[str, dict[str, Any]] = {}
     for raw in value:
@@ -343,7 +353,7 @@ def _assert_controller_mounts(value: object) -> None:
         mounts[destination] = mount
     expected = {
         "/etc/magic-glass-box": ("volume", False),
-        "/var/lib/magic-glass-box": ("volume", True),
+        state_directory: ("bind", True),
         "/var/run/docker.sock": ("bind", True),
     }
     if set(mounts) != set(expected) or any(
@@ -351,9 +361,12 @@ def _assert_controller_mounts(value: object) -> None:
         for path, (kind, writable) in expected.items()
     ):
         raise RemoteApplianceError("controller mount policy is invalid")
-    if any(
-        not isinstance(mounts[path].get("Name"), str) or not mounts[path]["Name"]
-        for path in ("/etc/magic-glass-box", "/var/lib/magic-glass-box")
+    config_name = mounts["/etc/magic-glass-box"].get("Name")
+    state_source = mounts[state_directory].get("Source")
+    if (
+        not isinstance(config_name, str)
+        or not config_name
+        or state_source != state_directory
     ):
         raise RemoteApplianceError("controller mount policy is invalid")
     engine_source = mounts["/var/run/docker.sock"].get("Source")
@@ -365,6 +378,8 @@ def inspect_controller_deployment(
     container_value: object,
     runner_value: object,
     engine_value: object,
+    *,
+    state_directory: object = CONTROLLER_STATE_DIRECTORY,
 ) -> dict[str, object]:
     container = _mapping(container_value, subject="controller inspection")
     controller_id = container.get("Id")
@@ -378,7 +393,7 @@ def inspect_controller_deployment(
     if image_id != deployment["controller_image_id"]:
         raise RemoteApplianceError("controller image does not match")
     _assert_controller_runtime(container, deployment)
-    _assert_controller_mounts(container.get("Mounts"))
+    _assert_controller_mounts(container.get("Mounts"), state_directory=state_directory)
     engine_mode, engine_sha256 = _engine_identity(
         engine_value, expected_mode=deployment["engine_mode"]
     )

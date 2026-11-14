@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parent.parent
@@ -176,6 +177,96 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
                 expected_state="succeeded",
                 expect_artifact=True,
             )
+
+    def test_appliance_matrix_arguments_are_all_or_nothing(self) -> None:
+        proof = load_live_proof_module()
+        empty = SimpleNamespace(
+            timeout_recipe_sha256=None,
+            isolation_seed_recipe_sha256=None,
+            isolation_check_recipe_sha256=None,
+            isolation_token=None,
+            timeout_wait_seconds=15.0,
+        )
+        self.assertIsNone(proof.appliance_matrix_authority(empty))
+
+        complete = SimpleNamespace(
+            timeout_recipe_sha256="1" * 64,
+            isolation_seed_recipe_sha256="2" * 64,
+            isolation_check_recipe_sha256="3" * 64,
+            isolation_token="4" * 64,
+            timeout_wait_seconds=15.0,
+        )
+        self.assertEqual(
+            proof.appliance_matrix_authority(complete),
+            {
+                "isolation_check_recipe_sha256": "3" * 64,
+                "isolation_seed_recipe_sha256": "2" * 64,
+                "isolation_token": "4" * 64,
+                "timeout_recipe_sha256": "1" * 64,
+                "timeout_wait_seconds": 15.0,
+            },
+        )
+        for invalid in (
+            SimpleNamespace(**{**vars(complete), "isolation_token": None}),
+            SimpleNamespace(**{**vars(complete), "isolation_token": "bad"}),
+            SimpleNamespace(**{**vars(complete), "timeout_wait_seconds": 0}),
+        ):
+            with (
+                self.subTest(invalid=vars(invalid)),
+                self.assertRaises(proof.LiveProofError),
+            ):
+                proof.appliance_matrix_authority(invalid)
+
+    def test_isolation_artifact_binds_phase_and_one_way_token_identity(self) -> None:
+        proof = load_live_proof_module()
+        token = "7" * 64
+        token_sha256 = hashlib.sha256(token.encode("ascii")).hexdigest()
+        summary = {
+            "boundary": {
+                "docker_authority": "absent",
+                "network_interfaces": ["lo"],
+                "network_routes": "loopback-only",
+                "root_filesystem": "read-only",
+                "runtime_user": "non-root",
+                "workspace": "read-only",
+            },
+            "candidate_token_absent": True,
+            "phase": "isolated",
+            "schema_version": 1,
+            "scratch_token_absent_before": True,
+            "status": "passed",
+            "token_sha256": token_sha256,
+        }
+        payload = (json.dumps(summary, sort_keys=True) + "\n").encode()
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            member = tarfile.TarInfo("m19b-isolation.json")
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+
+        proof._assert_isolation_artifact(
+            output.getvalue(),
+            expected_phase="isolated",
+            expected_token_sha256=token_sha256,
+        )
+        for field, value in (
+            ("phase", "seeded"),
+            ("token_sha256", "0" * 64),
+            ("candidate_token_absent", False),
+        ):
+            changed = {**summary, field: value}
+            changed_payload = (json.dumps(changed, sort_keys=True) + "\n").encode()
+            changed_output = io.BytesIO()
+            with tarfile.open(fileobj=changed_output, mode="w:gz") as archive:
+                member = tarfile.TarInfo("m19b-isolation.json")
+                member.size = len(changed_payload)
+                archive.addfile(member, io.BytesIO(changed_payload))
+            with self.subTest(field=field), self.assertRaises(proof.LiveProofError):
+                proof._assert_isolation_artifact(
+                    changed_output.getvalue(),
+                    expected_phase="isolated",
+                    expected_token_sha256=token_sha256,
+                )
 
     def test_atomic_private_json_is_mode_0600(self) -> None:
         proof = load_live_proof_module()

@@ -1,8 +1,9 @@
 # Containerized remote runner appliance
 
 **Status: active Milestone 19B. Checkpoint 3 proves the dedicated forced-SSH
-boundary against `forge`; full remote job/recovery/isolation acceptance and a
-preferred rootless deployment remain.**
+boundary against `forge`; the checkpoint-4 job/recovery/isolation harness is
+implemented but not yet accepted live, and a preferred rootless deployment
+remains.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -278,3 +279,41 @@ the appliance. Durable restart reconciliation without duplication, the full
 M15 exact-candidate/lost-response/cancellation/timeout/evidence matrix,
 job-to-job contamination proof, worker-visible containment, and a preferred
 rootless-engine deployment remain checkpoint 4 and milestone-exit work.
+
+## Checkpoint 4 pre-live implementation
+
+The first real-job preflight found an important namespace error before a job
+was launched. A named state volume appears at `/var/lib/magic-glass-box` inside
+the controller, but the Docker daemon reached through its socket interprets a
+job's bind source in the host namespace. The same string could therefore name
+different storage on the two sides of the controller boundary.
+
+The controller now receives one operator-private state directory as a bind at
+the same absolute source and destination. Deployment inspection requires that
+identity; a named volume, a different source, a different destination, or an
+untrusted relative path fails closed. This keeps job workspace and artifact
+binds inside the exact durable state that the controller initialized.
+
+The checkpoint-4 harness composes the existing M15 proof through the forced
+controller rather than defining a second execution protocol. It declares five
+digest-bound recipes and will prove:
+
+- an exact-candidate quality job whose first successful submit response is
+  discarded, followed by a controller restart and reconciliation to the same
+  execution ID;
+- explicit cancellation and an unpolled watchdog timeout with terminal
+  evidence;
+- two distinct disposable isolation jobs, where the first seeds a random
+  scratch token and the second attests that it cannot observe that token in
+  either scratch space or the candidate workspace; and
+- host-side inspection of every job's pinned image, non-root user, networkless
+  and read-only runtime, credential-free environment, and two unique exact
+  state-directory binds.
+
+The live run remains intentionally pending until this harness is committed as
+a clean candidate. Passing it in explicit `host_authority` mode will close the
+job matrix, not the preferred-rootless milestone exit.
+
+The pre-live candidate's serial gate passes 1,857 tests at 86% aggregate
+branch-aware coverage. The focused deployment-authority mutation campaign
+killed 785 of 874 mutants (89.82%).

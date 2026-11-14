@@ -96,6 +96,7 @@ class LiveControllerInspector:
             dict(container),
             {"runner": self.config.identity(), "status": "configured"},
             engine,
+            state_directory=str(self.config.state_directory),
         )
 
 
