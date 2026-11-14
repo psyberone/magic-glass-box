@@ -3402,8 +3402,9 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A is complete and M19B checkpoint 4 is accepted in
-explicit `host_authority` mode; the preferred rootless proof remains**
+**Status: active; M19A is complete, M19B checkpoint 4 is accepted in explicit
+`host_authority` mode, and the preferred-rootless checkpoint is implemented
+pre-live**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3530,9 +3531,10 @@ controller ID, performs only fixed bounded `docker container inspect` and
 entrypoint, numeric user, hardening flags, resource limits, restart/logging
 policy, exact mount set, signed runner deployment, and declared Docker engine
 mode. Its canonical non-secret result binds those facts to the literal
-`docker exec -i --user 65532:65532 <exact-id> ... invoke` forced command and an
-inspection digest. The retained local host-authority proof enters through the
-configured numeric user and consumes this exact inspector. The serial gate
+`docker --context <default|rootless> exec -i --user 65532:65532 <exact-id>
+... invoke` forced command and an inspection digest. The retained local
+host-authority proof enters through the configured numeric user and consumes
+this exact inspector. The serial gate
 passes 1,844 tests at 86% aggregate branch-aware coverage, with 100% for the
 deployment authority and 97% for its CLI. Focused mutation killed 931 of 1,027
 mutants (90.65%); surviving mutations are diagnostic text or behaviorally
@@ -3603,9 +3605,38 @@ killed 5 of 5 mutants (100%), including removal of the private spool directory
 and every generated mutation in `DockerCLI.create`. The broader focused
 deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).
 
-- Pin the forced command to `docker exec -i` against one exact controller
-  container ID and one fixed runner entrypoint. Ignore caller command text,
-  environment, TTY, forwarding, and container selection.
+The preferred-rootless checkpoint is implemented pre-live. Both engine modes
+now pin a literal Docker context, so installing rootless Docker cannot redirect
+a later compatibility invocation through mutable current-context state.
+Rootless inspection requires the exact per-user socket source, namespace group
+`0`, and Docker's rootless security marker; compatibility inspection requires
+the exact rootful socket. The full five-job matrix accepts
+`--engine-mode rootless --runner-account mgb-runner` and does not abbreviate
+the accepted lost-response/restart, cancellation, unpolled-timeout, evidence,
+isolation, mount, or cleanup checks.
+
+The administrative SSH alias and the rootless authority are deliberately
+separate. Before any remote effect, the harness resolves the dedicated account
+from the host identity database, requires one primary group, a canonical home
+and login shell, and no runner-side sudo, then validates that the account's
+named `rootless` context resolves only to `/run/user/<uid>/docker.sock`. Every
+Docker, state, configuration, forced-key, and cleanup operation is thereafter
+executed as that account; the forced client also logs in as it directly. This
+keeps the rootless daemon away from the human operator's sudo and credentials.
+
+The pre-live implementation gate passes 1,864 tests at 86% aggregate
+branch-aware coverage; the deployment-authority module is at 100% statement
+and branch coverage. A serial full-module mutation campaign killed 124 of 139
+mutants (89.21%), above the 80% floor.
+
+The read-only Forge preflight found `mgb-runner`, `uidmap`, its user Docker
+service, and lingering absent. No host state was changed. Those persistent
+prerequisites require an explicit provisioning action, after which the same
+matrix must pass live before M19B or M19 can close.
+
+- Pin the forced command to `docker --context <exact-mode> exec -i` against one
+  exact controller container ID and one fixed runner entrypoint. Ignore caller
+  command text, environment, TTY, forwarding, and container selection.
 - Keep the long-lived controller separate from disposable job containers.
   `docker exec` enters only the runner protocol; operator-authored,
   digest-bound recipes continue to run in fresh pinned job containers with

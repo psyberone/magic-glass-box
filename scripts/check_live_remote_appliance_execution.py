@@ -72,6 +72,7 @@ class ProofError(boundary.ProofError):
 def matrix_appliance_config(
     *,
     controller_image_id: str,
+    engine_mode: str = "host_authority",
     proof_image_id: str,
     state_identity: str,
     state_directory: str,
@@ -88,6 +89,7 @@ def matrix_appliance_config(
             state_identity=state_identity,
             socket_group=0,
             state_directory=state_directory,
+            engine_mode=engine_mode,
         )
     )
     common = {
@@ -511,6 +513,9 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         or boundary.SSH_ALIAS_RE.fullmatch(args.administrative_host) is None
         or boundary.IMAGE_REFERENCE_RE.fullmatch(args.controller_image) is None
         or boundary.IMAGE_REFERENCE_RE.fullmatch(args.proof_image) is None
+        or args.engine_mode not in {"rootless", "host_authority"}
+        or boundary.USER_RE.fullmatch(args.runner_account) is None
+        or args.runner_account == "root"
     ):
         raise ProofError("live matrix arguments are invalid")
     repository = args.repository.expanduser().resolve(strict=True)
@@ -535,11 +540,80 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         runner=runner,
         home=local_home,
     )
-    remote_uid = boundary._one_line(
+    administrative_uid = boundary._one_line(
         admin.run(["/usr/bin/id", "-u"]), subject="remote administrative user"
     )
-    if not remote_uid.isdigit() or remote_uid == "0":
-        raise ProofError("remote appliance account must be non-root")
+    if not administrative_uid.isdigit() or administrative_uid == "0":
+        raise ProofError("remote administrative account must be non-root")
+    socket_source = "/var/run/docker.sock"
+    forced_target = target
+    runner_account = target.user
+    runner_uid = administrative_uid
+    if args.engine_mode == "rootless":
+        account = boundary.parse_runner_account(
+            admin.run(["/usr/bin/getent", "passwd", args.runner_account]).stdout,
+            expected_handle=args.runner_account,
+        )
+        boundary.assert_runner_groups(
+            admin.run(["/usr/bin/id", "-G", account.handle]).stdout,
+            account=account,
+        )
+        runner_admin = boundary.RemoteAdmin(
+            ssh_binary=ssh_binary,
+            alias=args.administrative_host,
+            runner=runner,
+            home=local_home,
+            docker_context="rootless",
+            remote_account=account,
+        )
+        observed_uid = boundary._one_line(
+            runner_admin.run(["/usr/bin/id", "-u"]),
+            subject="dedicated runner account",
+        )
+        if observed_uid != str(account.uid):
+            raise ProofError("dedicated runner account is invalid")
+        runner_sudo = runner_admin.run(
+            ["/usr/bin/sudo", "-n", "/usr/bin/true"],
+            allow_failure=True,
+        )
+        if runner_sudo.returncode == 0:
+            raise ProofError("dedicated runner account has sudo authority")
+        context = boundary._strict_json(
+            runner_admin.run(
+                [boundary.REMOTE_DOCKER, "context", "inspect", "rootless"]
+            ).stdout,
+            subject="rootless Docker context",
+        )
+        socket_source = boundary.rootless_socket_from_context(
+            context, remote_uid=str(account.uid)
+        )
+        security_options = boundary._strict_json(
+            runner_admin.run(
+                [
+                    boundary.REMOTE_DOCKER,
+                    "info",
+                    "--format={{json .SecurityOptions}}",
+                ]
+            ).stdout,
+            subject="rootless Docker engine",
+        )
+        boundary.assert_rootless_security_options(security_options)
+        admin = runner_admin
+        forced_target = boundary.SSHTarget(
+            hostname=target.hostname,
+            user=account.handle,
+            port=target.port,
+        )
+        runner_account = account.handle
+        runner_uid = str(account.uid)
+    else:
+        admin = boundary.RemoteAdmin(
+            ssh_binary=ssh_binary,
+            alias=args.administrative_host,
+            runner=runner,
+            home=local_home,
+            docker_context="default",
+        )
     host_runner = admin.run(
         [
             "/bin/sh",
@@ -553,6 +627,8 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
     remote_home = boundary._one_line(
         admin.run(["/usr/bin/printenv", "HOME"]), subject="remote home directory"
     )
+    if args.engine_mode == "rootless" and remote_home != account.home:
+        raise ProofError("dedicated runner home is invalid")
     state_directory = boundary.remote_state_directory(remote_home, names)
     controller_image_id = _ensure_remote_image(
         docker_binary=docker_binary,
@@ -566,17 +642,21 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         image=args.proof_image,
         proof_root=proof_root,
     )
-    socket_group_text = boundary._one_line(
-        admin.run(["/usr/bin/stat", "--format=%g", "/var/run/docker.sock"]),
-        subject="remote Docker socket group",
-    )
-    if not socket_group_text.isdigit():
-        raise ProofError("remote Docker socket group is invalid")
-    socket_group = int(socket_group_text)
+    if args.engine_mode == "rootless":
+        socket_group = 0
+    else:
+        socket_group_text = boundary._one_line(
+            admin.run(["/usr/bin/stat", "--format=%g", socket_source]),
+            subject="remote Docker socket group",
+        )
+        if not socket_group_text.isdigit():
+            raise ProofError("remote Docker socket group is invalid")
+        socket_group = int(socket_group_text)
     state_identity = os.urandom(32).hex()
     isolation_token = os.urandom(32).hex()
     config = matrix_appliance_config(
         controller_image_id=controller_image_id,
+        engine_mode=args.engine_mode,
         proof_image_id=proof_image_id,
         state_identity=state_identity,
         state_directory=state_directory,
@@ -612,6 +692,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
                     names=names,
                     image=args.controller_image,
                     socket_group=socket_group,
+                    socket_source=socket_source,
                     state_directory=state_directory,
                 )
             ),
@@ -652,9 +733,10 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
             not isinstance(deployment, Mapping)
             or deployment.get("controller_id") != controller_id
             or deployment.get("controller_image_id") != controller_image_id
-            or deployment.get("engine_mode") != "host_authority"
+            or deployment.get("engine_mode") != args.engine_mode
             or deployment.get("state_identity") != state_identity
-            or deployment.get("forced_command") != ssh_forced_command(controller_id)
+            or deployment.get("forced_command")
+            != ssh_forced_command(controller_id, engine_mode=args.engine_mode)
         ):
             raise ProofError("appliance deployment identity does not match")
 
@@ -698,7 +780,9 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         expiry = (datetime.now(UTC) + timedelta(hours=4)).strftime("%Y%m%d%H%M%SZ")
         entry = boundary.forced_key_entry(
             public_key,
-            forced_command=ssh_forced_command(controller_id),
+            forced_command=ssh_forced_command(
+                controller_id, engine_mode=args.engine_mode
+            ),
             marker=names.marker,
             expiry=expiry,
         ).encode("ascii")
@@ -707,7 +791,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         execution.write_private_json(
             connection_path,
             {
-                "account": target.user,
+                "account": forced_target.user,
                 "git_binary": str(git_binary),
                 "host": target.hostname,
                 "identity_file": str(key_path),
@@ -796,7 +880,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
             "controller_image_id": controller_image_id,
             "controller_restart": restart_evidence,
             "deployment_sha256": deployment["deployment_sha256"],
-            "engine_mode": "host_authority",
+            "engine_mode": args.engine_mode,
             "host_mgb_dependency": "absent",
             "inspection_sha256": deployment["inspection_sha256"],
             "job_container_count": len(job_inspections),
@@ -805,6 +889,8 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
             "proof_id": args.proof_id,
             "proof_image_id": proof_image_id,
             "remote_images_retained": True,
+            "runner_account": runner_account,
+            "runner_uid": runner_uid,
             "schema_version": 1,
             "status": "passed",
         }
@@ -920,6 +1006,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="magic-glass-box/remote-runner:m19b4-dev",
     )
     parser.add_argument("--proof-image", default="magic-glass-box/m15-proof:m19b4-dev")
+    parser.add_argument(
+        "--engine-mode",
+        choices=("rootless", "host_authority"),
+        default="host_authority",
+    )
+    parser.add_argument("--runner-account", default="mgb-runner")
     parser.add_argument("--confirmation", required=True)
     return parser
 

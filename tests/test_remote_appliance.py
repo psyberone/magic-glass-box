@@ -139,7 +139,7 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             "HostConfig": {
                 "CapAdd": None,
                 "CapDrop": ["ALL"],
-                "GroupAdd": [],
+                "GroupAdd": ["0"],
                 "LogConfig": {"Config": {}, "Type": "none"},
                 "Memory": 536870912,
                 "NanoCpus": 2000000000,
@@ -192,7 +192,14 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         controller_id = "9" * 64
         self.assertEqual(
             ssh_forced_command(controller_id),
-            "/usr/bin/docker exec -i --user 65532:65532 "
+            "/usr/bin/docker --context default exec -i --user 65532:65532 "
+            + controller_id
+            + " /usr/local/bin/magic-glass-box-remote-runner invoke "
+            "--config /etc/magic-glass-box/remote-runner.json",
+        )
+        self.assertEqual(
+            ssh_forced_command(controller_id, engine_mode="rootless"),
+            "/usr/bin/docker --context rootless exec -i --user 65532:65532 "
             + controller_id
             + " /usr/local/bin/magic-glass-box-remote-runner invoke "
             "--config /etc/magic-glass-box/remote-runner.json",
@@ -200,6 +207,8 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         for invalid in ("mgb-controller", "9" * 63, "9" * 64 + " invoke", "A" * 64):
             with self.subTest(invalid=invalid), self.assertRaises(RemoteApplianceError):
                 ssh_forced_command(invalid)
+        with self.assertRaises(RemoteApplianceError):
+            ssh_forced_command(controller_id, engine_mode="other")
 
     def test_inspection_binds_live_controller_engine_and_forced_command(self) -> None:
         runner = self.runner_inspection()
@@ -230,7 +239,7 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             "deployment_sha256": runner_deployment["deployment_sha256"],
             "engine_identity_sha256": engine_sha256,
             "engine_mode": "rootless",
-            "forced_command": ssh_forced_command("9" * 64),
+            "forced_command": ssh_forced_command("9" * 64, engine_mode="rootless"),
             "protocol_version": 1,
             "schema_version": 1,
             "state_identity": "7" * 64,
@@ -327,7 +336,10 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             ("NanoCpus", 2000000001),
             ("RestartPolicy", {"MaximumRetryCount": 0, "Name": "no"}),
             ("LogConfig", {"Config": {}, "Type": "json-file"}),
-            ("GroupAdd", ["0"]),
+            ("GroupAdd", []),
+            ("GroupAdd", ["1"]),
+            ("GroupAdd", [0]),
+            ("GroupAdd", ["0", "1"]),
         )
         for field, unsafe in runtime_cases:
             container = self.container_inspection()
@@ -347,6 +359,9 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         host = container["HostConfig"]
         assert isinstance(host, dict)
         host["GroupAdd"] = ["0"]
+        mounts = container["Mounts"]
+        assert isinstance(mounts, list)
+        mounts[2]["Source"] = "/var/run/docker.sock"
         engine = self.rootless_engine()
         engine["SecurityOptions"] = ["name=seccomp"]
 
@@ -357,11 +372,24 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         )
 
         self.assertEqual(observed["engine_mode"], "host_authority")
+        wrong_socket = self.container_inspection()
+        wrong_host = wrong_socket["HostConfig"]
+        assert isinstance(wrong_host, dict)
+        wrong_host["GroupAdd"] = ["0"]
+        with self.assertRaisesRegex(RemoteApplianceError, "mount policy"):
+            inspect_controller_deployment(
+                wrong_socket,
+                self.runner_inspection(authority),
+                engine,
+            )
         for invalid_groups in ([], [0], ["0", "1"], "0"):
             rejected = self.container_inspection()
             rejected_host = rejected["HostConfig"]
             assert isinstance(rejected_host, dict)
             rejected_host["GroupAdd"] = invalid_groups
+            rejected_mounts = rejected["Mounts"]
+            assert isinstance(rejected_mounts, list)
+            rejected_mounts[2]["Source"] = "/var/run/docker.sock"
             with (
                 self.subTest(groups=invalid_groups),
                 self.assertRaises(RemoteApplianceError),
@@ -472,6 +500,8 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
         mismatched_state[1]["Source"] = "/srv/other-state"
         relative_engine = json.loads(json.dumps(baseline_mounts))
         relative_engine[2]["Source"] = "relative.sock"
+        rootful_engine = json.loads(json.dumps(baseline_mounts))
+        rootful_engine[2]["Source"] = "/var/run/docker.sock"
         duplicate = json.loads(json.dumps(baseline_mounts))
         duplicate[1]["Destination"] = duplicate[0]["Destination"]
         wrong_access = json.loads(json.dumps(baseline_mounts))
@@ -489,6 +519,7 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             (self.container_inspection(Mounts=state_volume), "mount policy"),
             (self.container_inspection(Mounts=mismatched_state), "mount policy"),
             (self.container_inspection(Mounts=relative_engine), "mount policy"),
+            (self.container_inspection(Mounts=rootful_engine), "mount policy"),
             (self.container_inspection(Mounts=duplicate), "mount policy"),
             (self.container_inspection(Mounts=wrong_access), "mount policy"),
             (self.container_inspection(Mounts=writable_config), "mount policy"),

@@ -67,6 +67,14 @@ class RemoteNames:
     backup: str
 
 
+@dataclass(frozen=True)
+class RunnerAccount:
+    handle: str
+    uid: int
+    gid: int
+    home: str
+
+
 def _strict_json(raw: bytes, *, subject: str) -> object:
     if not raw or len(raw) > MAX_OUTPUT_BYTES:
         raise ProofError(f"{subject} is invalid")
@@ -129,6 +137,92 @@ def parse_ssh_configuration(raw: bytes) -> SSHTarget:
     return SSHTarget(hostname=hostname, user=user, port=port)
 
 
+def parse_runner_account(raw: bytes, *, expected_handle: str) -> RunnerAccount:
+    if (
+        not raw
+        or len(raw) > MAX_OUTPUT_BYTES
+        or USER_RE.fullmatch(expected_handle) is None
+        or expected_handle == "root"
+    ):
+        raise ProofError("dedicated runner account is invalid")
+    try:
+        lines = raw.decode("utf-8", errors="strict").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ProofError("dedicated runner account is invalid") from exc
+    if len(lines) != 1:
+        raise ProofError("dedicated runner account is invalid")
+    fields = lines[0].split(":")
+    if len(fields) != 7:
+        raise ProofError("dedicated runner account is invalid")
+    handle, _, uid_text, gid_text, _, home, shell = fields
+    home_path = PurePosixPath(home)
+    if (
+        handle != expected_handle
+        or fields[1] != "x"
+        or re.fullmatch(r"[1-9][0-9]*", uid_text) is None
+        or re.fullmatch(r"[1-9][0-9]*", gid_text) is None
+        or int(uid_text) > 2**31 - 1
+        or int(gid_text) > 2**31 - 1
+        or not home_path.is_absolute()
+        or home_path.as_posix() != home
+        or home != f"/home/{handle}"
+        or shell not in {"/bin/bash", "/bin/sh"}
+    ):
+        raise ProofError("dedicated runner account is invalid")
+    return RunnerAccount(
+        handle=handle,
+        uid=int(uid_text),
+        gid=int(gid_text),
+        home=home,
+    )
+
+
+def assert_runner_groups(raw: bytes, *, account: RunnerAccount) -> None:
+    if not isinstance(account, RunnerAccount) or not raw or len(raw) > 4096:
+        raise ProofError("dedicated runner account groups are invalid")
+    try:
+        value = raw.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise ProofError("dedicated runner account groups are invalid") from exc
+    if value != str(account.gid):
+        raise ProofError("dedicated runner account groups are invalid")
+
+
+def rootless_socket_from_context(value: object, *, remote_uid: str) -> str:
+    if (
+        not isinstance(remote_uid, str)
+        or re.fullmatch(r"[1-9][0-9]*", remote_uid) is None
+        or int(remote_uid) > 2**31 - 1
+        or not isinstance(value, list)
+        or len(value) != 1
+        or not isinstance(value[0], Mapping)
+        or value[0].get("Name") != "rootless"
+    ):
+        raise ProofError("rootless Docker context is invalid")
+    endpoints = value[0].get("Endpoints")
+    if not isinstance(endpoints, Mapping):
+        raise ProofError("rootless Docker context is invalid")
+    docker = endpoints.get("docker")
+    expected = f"unix:///run/user/{remote_uid}/docker.sock"
+    if (
+        not isinstance(docker, Mapping)
+        or docker.get("Host") != expected
+        or docker.get("SkipTLSVerify") is not False
+    ):
+        raise ProofError("rootless Docker context is invalid")
+    return expected.removeprefix("unix://")
+
+
+def assert_rootless_security_options(value: object) -> None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not isinstance(item, str) or not item for item in value)
+        or value.count("name=rootless") != 1
+    ):
+        raise ProofError("rootless Docker engine is unavailable")
+
+
 def forced_key_entry(
     public_key: str,
     *,
@@ -137,11 +231,26 @@ def forced_key_entry(
     expiry: str,
 ) -> str:
     parts = public_key.strip().split()
-    expected_prefix = f"{REMOTE_DOCKER} exec -i --user 65532:65532 "
     expected_suffix = f" {RUNNER_ENTRYPOINT} invoke --config {RUNNER_CONFIG}"
-    controller_id = forced_command.removeprefix(expected_prefix).removesuffix(
-        expected_suffix
-    )
+    controller_id = ""
+    engine_mode = ""
+    for candidate_mode, expected_prefix in (
+        (
+            "host_authority",
+            f"{REMOTE_DOCKER} --context default exec -i --user 65532:65532 ",
+        ),
+        (
+            "rootless",
+            f"{REMOTE_DOCKER} --context rootless exec -i --user 65532:65532 ",
+        ),
+    ):
+        candidate = forced_command.removeprefix(expected_prefix).removesuffix(
+            expected_suffix
+        )
+        if boundary_id := (candidate if CONTAINER_ID_RE.fullmatch(candidate) else ""):
+            controller_id = boundary_id
+            engine_mode = candidate_mode
+            break
     if (
         len(parts) < 2
         or parts[0] != "ssh-ed25519"
@@ -149,7 +258,7 @@ def forced_key_entry(
         or MARKER_RE.fullmatch(marker) is None
         or EXPIRY_RE.fullmatch(expiry) is None
         or CONTAINER_ID_RE.fullmatch(controller_id) is None
-        or forced_command != ssh_forced_command(controller_id)
+        or forced_command != ssh_forced_command(controller_id, engine_mode=engine_mode)
         or any(mark in forced_command for mark in ('"', "\\", "\r", "\n"))
     ):
         raise ProofError("forced SSH key authority is invalid")
@@ -239,6 +348,7 @@ def appliance_config(
     state_identity: str,
     socket_group: int,
     state_directory: str,
+    engine_mode: str = "host_authority",
 ) -> bytes:
     state_path = PurePosixPath(state_directory)
     if (
@@ -247,6 +357,7 @@ def appliance_config(
         or isinstance(socket_group, bool)
         or not isinstance(socket_group, int)
         or not 0 <= socket_group <= 2**31 - 1
+        or engine_mode not in {"rootless", "host_authority"}
         or not state_path.is_absolute()
         or state_path.as_posix() != state_directory
         or state_directory == "/"
@@ -256,12 +367,12 @@ def appliance_config(
         raise ProofError("appliance configuration authority is invalid")
     value = {
         "deployment": {
-            "accept_host_authority": True,
+            "accept_host_authority": engine_mode == "host_authority",
             "controller_cpu_millis": 2000,
             "controller_image_id": controller_image_id,
             "controller_memory_bytes": 536870912,
             "controller_pids_limit": 128,
-            "engine_mode": "host_authority",
+            "engine_mode": engine_mode,
             "protocol_version": 1,
             "state_identity": state_identity,
         },
@@ -429,19 +540,56 @@ class RemoteAdmin:
         alias: str,
         runner: BoundedCommandRunner,
         home: Path,
+        docker_context: str | None = None,
+        remote_account: RunnerAccount | None = None,
     ) -> None:
-        if SSH_ALIAS_RE.fullmatch(alias) is None:
+        if (
+            SSH_ALIAS_RE.fullmatch(alias) is None
+            or docker_context
+            not in {
+                None,
+                "default",
+                "rootless",
+            }
+            or remote_account is not None
+            and (
+                not isinstance(remote_account, RunnerAccount)
+                or docker_context != "rootless"
+            )
+        ):
             raise ProofError("administrative SSH alias is invalid")
         self.ssh_binary = ssh_binary
         self.alias = alias
         self.runner = runner
         self.home = home
+        self.docker_context = docker_context
+        self.remote_account = remote_account
 
     def command(self, arguments: Sequence[str]) -> list[str]:
         if not arguments or any(
             not isinstance(item, str) or not item for item in arguments
         ):
             raise ProofError("remote administrative command is invalid")
+        remote_arguments = list(arguments)
+        if self.docker_context is not None and remote_arguments[0] == REMOTE_DOCKER:
+            remote_arguments = [
+                REMOTE_DOCKER,
+                "--context",
+                self.docker_context,
+                *remote_arguments[1:],
+            ]
+        if self.remote_account is not None:
+            remote_arguments = [
+                "/usr/bin/sudo",
+                "-n",
+                "-u",
+                self.remote_account.handle,
+                "-H",
+                "--",
+                "/usr/bin/env",
+                f"XDG_RUNTIME_DIR=/run/user/{self.remote_account.uid}",
+                *remote_arguments,
+            ]
         return [
             str(self.ssh_binary),
             "-T",
@@ -454,7 +602,7 @@ class RemoteAdmin:
             "-o",
             "RequestTTY=no",
             self.alias,
-            shlex.join(arguments),
+            shlex.join(remote_arguments),
         ]
 
     def run(
@@ -588,8 +736,24 @@ def _write_config_volume(
 
 
 def _create_controller_arguments(
-    *, names: RemoteNames, image: str, socket_group: int, state_directory: str
+    *,
+    names: RemoteNames,
+    image: str,
+    socket_group: int,
+    state_directory: str,
+    socket_source: str = "/var/run/docker.sock",
 ) -> list[str]:
+    socket_path = PurePosixPath(socket_source)
+    if (
+        isinstance(socket_group, bool)
+        or not isinstance(socket_group, int)
+        or not 0 <= socket_group <= 2**31 - 1
+        or not socket_path.is_absolute()
+        or socket_path.as_posix() != socket_source
+        or socket_source == "/"
+        or any(mark in socket_source for mark in (",", "\x00", "\r", "\n"))
+    ):
+        raise ProofError("controller Docker socket authority is invalid")
     return [
         REMOTE_DOCKER,
         "create",
@@ -621,7 +785,7 @@ def _create_controller_arguments(
         "--mount",
         f"type=bind,src={state_directory},dst={state_directory}",
         "--mount",
-        "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
+        f"type=bind,src={socket_source},dst=/var/run/docker.sock",
         image,
     ]
 
@@ -852,6 +1016,7 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         alias=args.administrative_host,
         runner=runner,
         home=local_home,
+        docker_context="default",
     )
     remote_uid = _one_line(
         admin.run(["/usr/bin/id", "-u"]), subject="remote administrative user"

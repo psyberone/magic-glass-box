@@ -1,8 +1,8 @@
 # Containerized remote runner appliance
 
 **Status: active Milestone 19B. Checkpoint 4 is accepted in explicit
-`host_authority` mode against `forge`; the preferred rootless deployment still
-remains before the milestone exit.**
+`host_authority` mode against `forge`; the preferred-rootless checkpoint is
+implemented pre-live and still requires host provisioning and acceptance.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -57,19 +57,21 @@ An appliance-backed SSH controller requires:
    state directory bind mounted at the same absolute host/container path, and
    access to one explicitly selected Docker engine.
 4. A dedicated SSH key whose `authorized_keys` entry uses `restrict` and a
-   fixed command equivalent to:
+   fixed command with an explicit Docker context:
 
    ```text
-   /usr/bin/docker exec -i --user 65532:65532 <exact-container-id> /usr/local/bin/magic-glass-box-remote-runner invoke --config /etc/magic-glass-box/remote-runner.json
+   /usr/bin/docker --context <default|rootless> exec -i --user 65532:65532 <exact-container-id> /usr/local/bin/magic-glass-box-remote-runner invoke --config /etc/magic-glass-box/remote-runner.json
    ```
 
 5. An inspected deployment identity registered with the MGB execution
    provider before any project capability is bound.
 
 The forced command pins an exact controller ID, not a caller-provided name.
-It ignores `SSH_ORIGINAL_COMMAND`, forwards no SSH environment, allocates no
-TTY, and accepts only the bounded protocol document on stdin. A small fixed
-host bridge may replace the literal command when deployment health checks are
+It also pins `default` for compatibility mode or `rootless` for the preferred
+mode instead of inheriting the account's currently selected Docker context. It
+ignores `SSH_ORIGINAL_COMMAND`, forwards no SSH environment, allocates no TTY,
+and accepts only the bounded protocol document on stdin. A small fixed host
+bridge may replace the literal command when deployment health checks are
 needed, but it may only inspect and enter that one configured controller. It
 must never evaluate caller text or expose a general host-command path.
 
@@ -80,9 +82,20 @@ host-root-equivalent authority. Putting the runner in a container standardizes
 its environment; it does not make that socket harmless.
 
 The preferred deployment therefore uses a dedicated rootless Docker daemon
-owned by the remote runner account. The controller may manage only that
-daemon's images, volumes, and job containers. Compromise then reaches the
-runner account's isolated engine rather than silently becoming host root.
+owned by a credential-free remote runner account with one primary group and no
+sudo, administrative, rootful-Docker, or unrelated project authority. The
+controller may manage only that daemon's images, volumes, and job containers.
+Compromise then reaches the deliberately narrow runner account rather than
+host root or the human operator's home and credentials.
+
+The controller and every disposable job run on that same rootless daemon. The
+numeric `65532:65532` identity therefore maps consistently for the private
+state bind. Namespace group `0` grants the controller access only to the
+rootless daemon owner's socket; it is not host group `0`. Inspection requires
+the exact `/run/user/<runner-uid>/docker.sock` source and Docker's rootless
+security marker. Compatibility mode instead requires the exact rootful socket
+and the explicit `default` context. Neither mode silently follows the current
+CLI context.
 
 Rootful Docker may remain an explicitly accepted compatibility mode, labelled
 as host-authority mode in inspection and registration. There is no silent
@@ -346,3 +359,34 @@ aggregate branch-aware coverage. Its exact changed-boundary mutation selection
 killed 5 of 5 mutants (100%), including removal of the private spool directory
 and every generated mutation in `DockerCLI.create`. The broader focused
 deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).
+
+## Preferred-rootless pre-live checkpoint
+
+The full checkpoint-4 matrix now has a rootless deployment mode; it is not a
+smaller smoke test. `--engine-mode rootless --runner-account mgb-runner` makes
+the administrative `forge` login only a bounded provisioning carrier. The
+harness resolves the exact dedicated account, requires its canonical home and
+login shell, refuses supplemental groups or runner-side sudo, and validates
+that its named `rootless` context points only to its own per-user Unix socket.
+Every image, state, volume, controller, job, inspection, and cleanup operation
+then executes as that account. The temporary forced key is installed in that
+account's home and the proof client connects as that account directly.
+
+The controller and job containers remain numeric non-root, cap-dropped,
+networkless, read-only-root processes. The rootless controller receives only
+namespace group `0` for its own engine socket. Deployment inspection rejects a
+rootful socket in rootless mode, a per-user socket in host-authority mode, an
+implicit Docker context, or an engine whose security options omit the rootless
+marker.
+
+The pre-live implementation gate passes 1,864 tests at 86% aggregate
+branch-aware coverage; the deployment-authority module is at 100% statement
+and branch coverage. A serial full-module mutation campaign killed 124 of 139
+mutants (89.21%), above the 80% floor.
+
+The read-only Forge preflight on 2026-11-13 found the expected setup work: the
+`mgb-runner` account, `uidmap` package, user service, and lingering state are
+all absent. No host state was changed. Provisioning those persistent host
+objects requires a separate explicit operator action; the milestone remains
+open until the complete five-job proof and exact cleanup pass through the
+dedicated rootless account.

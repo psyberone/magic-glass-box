@@ -26,6 +26,26 @@ def load_proof_module():
 
 
 class M19BApplianceExecutionProofTests(unittest.TestCase):
+    def test_live_parser_requires_an_explicit_supported_engine_mode(self) -> None:
+        proof = load_proof_module()
+        args = proof.build_parser().parse_args(
+            [
+                "--repository",
+                "/private/repository",
+                "--proof-root",
+                "/private/proof",
+                "--proof-id",
+                "proof-12345678",
+                "--engine-mode",
+                "rootless",
+                "--confirmation",
+                proof.CONFIRMATION,
+            ]
+        )
+
+        self.assertEqual(args.engine_mode, "rootless")
+        self.assertEqual(args.runner_account, "mgb-runner")
+
     def test_failure_inventory_is_bounded_to_safe_job_state(self) -> None:
         proof = load_proof_module()
         execution_id = "rex_" + "1" * 32
@@ -68,6 +88,7 @@ class M19BApplianceExecutionProofTests(unittest.TestCase):
         document = json.loads(
             proof.matrix_appliance_config(
                 controller_image_id=controller_image,
+                engine_mode="rootless",
                 proof_image_id=proof_image,
                 state_identity="4" * 64,
                 state_directory="/srv/mgb/m19b4-proof",
@@ -77,6 +98,8 @@ class M19BApplianceExecutionProofTests(unittest.TestCase):
 
         self.assertEqual(document["schema_version"], 2)
         self.assertEqual(document["state_directory"], "/srv/mgb/m19b4-proof")
+        self.assertEqual(document["deployment"]["engine_mode"], "rootless")
+        self.assertIs(document["deployment"]["accept_host_authority"], False)
         self.assertEqual(
             document["deployment"]["controller_image_id"], controller_image
         )

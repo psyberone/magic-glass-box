@@ -11,6 +11,7 @@ from .domain import canonical_json
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+ROOTLESS_SOCKET_RE = re.compile(r"^/run/user/[1-9][0-9]*/docker[.]sock$")
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_MEMORY_BYTES = 64 * 1024 * 1024 * 1024
 CONTROLLER_ENTRYPOINT = "/usr/local/bin/magic-glass-box-remote-runner"
@@ -150,14 +151,19 @@ class RemoteRunnerDeployment:
         }
 
 
-def ssh_forced_command(controller_id: object) -> str:
+def ssh_forced_command(
+    controller_id: object, *, engine_mode: str = "host_authority"
+) -> str:
     if (
         not isinstance(controller_id, str)
         or CONTAINER_ID_RE.fullmatch(controller_id) is None
+        or engine_mode not in {"rootless", "host_authority"}
     ):
         raise RemoteApplianceError("controller identity is invalid")
+    docker_context = "rootless" if engine_mode == "rootless" else "default"
+    docker = f"/usr/bin/docker --context {docker_context}"
     return (
-        "/usr/bin/docker exec -i --user 65532:65532 "
+        f"{docker} exec -i --user 65532:65532 "
         f"{controller_id} {CONTROLLER_ENTRYPOINT} invoke "
         f"--config {CONTROLLER_CONFIG}"
     )
@@ -305,6 +311,17 @@ def _assert_controller_runtime(
     security = host.get("SecurityOpt")
     extra_groups = host.get("GroupAdd") or []
     engine_mode = deployment["engine_mode"]
+    groups_valid = (
+        engine_mode == "rootless"
+        and extra_groups == ["0"]
+        or (
+            engine_mode == "host_authority"
+            and isinstance(extra_groups, list)
+            and len(extra_groups) == 1
+            and isinstance(extra_groups[0], str)
+            and extra_groups[0].isdigit()
+        )
+    )
     if (
         host.get("ReadonlyRootfs") is not True
         or host.get("NetworkMode") != "none"
@@ -318,22 +335,14 @@ def _assert_controller_runtime(
         or host.get("NanoCpus") != deployment["controller_cpu_millis"] * 1_000_000
         or restart != {"MaximumRetryCount": 0, "Name": "unless-stopped"}
         or logging != {"Config": {}, "Type": "none"}
-        or not isinstance(extra_groups, list)
-        or (
-            engine_mode == "rootless"
-            and extra_groups
-            or engine_mode == "host_authority"
-            and (
-                len(extra_groups) != 1
-                or not isinstance(extra_groups[0], str)
-                or not extra_groups[0].isdigit()
-            )
-        )
+        or not groups_valid
     ):
         raise RemoteApplianceError("controller runtime policy is invalid")
 
 
-def _assert_controller_mounts(value: object, *, state_directory: object) -> None:
+def _assert_controller_mounts(
+    value: object, *, engine_mode: object, state_directory: object
+) -> None:
     if not isinstance(value, list) or len(value) != 3:
         raise RemoteApplianceError("controller mount policy is invalid")
     if (
@@ -370,7 +379,13 @@ def _assert_controller_mounts(value: object, *, state_directory: object) -> None
     ):
         raise RemoteApplianceError("controller mount policy is invalid")
     engine_source = mounts["/var/run/docker.sock"].get("Source")
-    if not isinstance(engine_source, str) or not engine_source.startswith("/"):
+    source_valid = isinstance(engine_source, str) and (
+        engine_mode == "rootless"
+        and ROOTLESS_SOCKET_RE.fullmatch(engine_source) is not None
+        or engine_mode == "host_authority"
+        and engine_source == "/var/run/docker.sock"
+    )
+    if not source_valid:
         raise RemoteApplianceError("controller mount policy is invalid")
 
 
@@ -393,7 +408,11 @@ def inspect_controller_deployment(
     if image_id != deployment["controller_image_id"]:
         raise RemoteApplianceError("controller image does not match")
     _assert_controller_runtime(container, deployment)
-    _assert_controller_mounts(container.get("Mounts"), state_directory=state_directory)
+    _assert_controller_mounts(
+        container.get("Mounts"),
+        engine_mode=deployment["engine_mode"],
+        state_directory=state_directory,
+    )
     engine_mode, engine_sha256 = _engine_identity(
         engine_value, expected_mode=deployment["engine_mode"]
     )
@@ -404,7 +423,7 @@ def inspect_controller_deployment(
         "deployment_sha256": deployment["deployment_sha256"],
         "engine_identity_sha256": engine_sha256,
         "engine_mode": engine_mode,
-        "forced_command": ssh_forced_command(controller_id),
+        "forced_command": ssh_forced_command(controller_id, engine_mode=engine_mode),
         "protocol_version": deployment["protocol_version"],
         "schema_version": 1,
         "state_identity": deployment["state_identity"],

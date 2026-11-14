@@ -755,6 +755,7 @@ make live-remote-appliance-execution \
     --administrative-host forge \
     --controller-image magic-glass-box/remote-runner:<unique-tag> \
     --proof-image magic-glass-box/m15-proof:<unique-tag> \
+    --engine-mode host_authority \
     --proof-id forge-YYYYMMDD-a \
     --proof-root /absolute/private/new-proof-root \
     --confirmation I_UNDERSTAND_THIS_RUNS_REMOTE_APPLIANCE_JOBS"
@@ -765,6 +766,27 @@ controller-restart reconciliation without duplication, cancellation, unpolled
 timeout, isolation, evidence, containment, and exact cleanup in explicit
 `host_authority` mode. Preferred rootless deployment remains the M19B exit
 work.
+
+The pre-live preferred mode reuses that complete matrix after a dedicated
+credential-free `mgb-runner` account and its rootless Docker user service have
+been provisioned:
+
+```console
+make live-remote-appliance-execution \
+  M19B_EXECUTION_PROOF_ARGS="--repository '$PWD' \
+    --administrative-host forge \
+    --controller-image magic-glass-box/remote-runner:<unique-tag> \
+    --proof-image magic-glass-box/m15-proof:<unique-tag> \
+    --engine-mode rootless \
+    --runner-account mgb-runner \
+    --proof-id forge-YYYYMMDD-rootless-a \
+    --proof-root /absolute/private/new-proof-root \
+    --confirmation I_UNDERSTAND_THIS_RUNS_REMOTE_APPLIANCE_JOBS"
+```
+
+The harness fails closed unless the account has one primary group, no sudo,
+an exact per-user rootless context/socket, and a Docker engine reporting
+rootless mode. It never falls back to the rootful `default` context.
 
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected

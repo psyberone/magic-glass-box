@@ -26,6 +26,154 @@ def load_proof_module():
 
 
 class M19BForcedSSHProofTests(unittest.TestCase):
+    def test_dedicated_runner_account_is_non_privileged_and_exact(self) -> None:
+        proof = load_proof_module()
+        account = proof.parse_runner_account(
+            b"mgb-runner:x:1002:1002::/home/mgb-runner:/bin/bash\n",
+            expected_handle="mgb-runner",
+        )
+
+        self.assertEqual(
+            account,
+            proof.RunnerAccount(
+                handle="mgb-runner",
+                uid=1002,
+                gid=1002,
+                home="/home/mgb-runner",
+            ),
+        )
+        proof.assert_runner_groups(b"1002\n", account=account)
+        for invalid in (
+            b"mgb-runner:x:0:0::/root:/bin/bash\n",
+            b"other:x:1002:1002::/home/other:/bin/bash\n",
+            b"mgb-runner:x:1002:1002::/:/bin/bash\n",
+            b"mgb-runner:x:1002:1002::/home/mgb-runner:/usr/sbin/nologin\n",
+            b"mgb-runner:x:1002:1002::/home/mgb-runner:/bin/bash\nextra\n",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(proof.ProofError):
+                proof.parse_runner_account(invalid, expected_handle="mgb-runner")
+        for invalid_groups in (b"1002 27\n", b"27\n", b"group\n", b""):
+            with (
+                self.subTest(invalid_groups=invalid_groups),
+                self.assertRaises(proof.ProofError),
+            ):
+                proof.assert_runner_groups(invalid_groups, account=account)
+
+    def test_rootless_context_is_exact_and_never_falls_back(self) -> None:
+        proof = load_proof_module()
+        context = [
+            {
+                "Endpoints": {
+                    "docker": {
+                        "Host": "unix:///run/user/1001/docker.sock",
+                        "SkipTLSVerify": False,
+                    }
+                },
+                "Name": "rootless",
+            }
+        ]
+
+        self.assertEqual(
+            proof.rootless_socket_from_context(context, remote_uid="1001"),
+            "/run/user/1001/docker.sock",
+        )
+        proof.assert_rootless_security_options(
+            ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"]
+        )
+        for invalid in (
+            [],
+            [{**context[0], "Name": "default"}],
+            [
+                {
+                    **context[0],
+                    "Endpoints": {
+                        "docker": {
+                            "Host": "unix:///var/run/docker.sock",
+                            "SkipTLSVerify": False,
+                        }
+                    },
+                }
+            ],
+            [
+                {
+                    **context[0],
+                    "Endpoints": {
+                        "docker": {
+                            "Host": "unix:///run/user/1002/docker.sock",
+                            "SkipTLSVerify": False,
+                        }
+                    },
+                }
+            ],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(proof.ProofError):
+                proof.rootless_socket_from_context(invalid, remote_uid="1001")
+        for invalid_options in (
+            [],
+            ["name=seccomp"],
+            ["name=rootless", False],
+            "name=rootless",
+        ):
+            with (
+                self.subTest(invalid_options=invalid_options),
+                self.assertRaises(proof.ProofError),
+            ):
+                proof.assert_rootless_security_options(invalid_options)
+
+    def test_remote_admin_can_pin_only_the_rootless_docker_context(self) -> None:
+        proof = load_proof_module()
+        admin = proof.RemoteAdmin(
+            ssh_binary=Path("/usr/bin/ssh"),
+            alias="forge",
+            runner=proof.BoundedCommandRunner(),
+            home=Path("/private/home"),
+            docker_context="rootless",
+        )
+
+        self.assertEqual(
+            admin.command(["/usr/bin/docker", "image", "inspect", "exact"])[-1],
+            "/usr/bin/docker --context rootless image inspect exact",
+        )
+        self.assertEqual(admin.command(["/usr/bin/id", "-u"])[-1], "/usr/bin/id -u")
+        rootful = proof.RemoteAdmin(
+            ssh_binary=Path("/usr/bin/ssh"),
+            alias="forge",
+            runner=proof.BoundedCommandRunner(),
+            home=Path("/private/home"),
+            docker_context="default",
+        )
+        self.assertEqual(
+            rootful.command(["/usr/bin/docker", "info"])[-1],
+            "/usr/bin/docker --context default info",
+        )
+        isolated = proof.RemoteAdmin(
+            ssh_binary=Path("/usr/bin/ssh"),
+            alias="forge",
+            runner=proof.BoundedCommandRunner(),
+            home=Path("/private/home"),
+            docker_context="rootless",
+            remote_account=proof.RunnerAccount(
+                handle="mgb-runner",
+                uid=1002,
+                gid=1002,
+                home="/home/mgb-runner",
+            ),
+        )
+        self.assertEqual(
+            isolated.command(["/usr/bin/docker", "info"])[-1],
+            "/usr/bin/sudo -n -u mgb-runner -H -- /usr/bin/env "
+            "XDG_RUNTIME_DIR=/run/user/1002 "
+            "/usr/bin/docker --context rootless info",
+        )
+        with self.assertRaises(proof.ProofError):
+            proof.RemoteAdmin(
+                ssh_binary=Path("/usr/bin/ssh"),
+                alias="forge",
+                runner=proof.BoundedCommandRunner(),
+                home=Path("/private/home"),
+                docker_context="default;touch",
+            )
+
     def test_resolved_ssh_target_is_exact_and_discards_admin_proxy(self) -> None:
         proof = load_proof_module()
         raw = b"user mike\nhostname 192.0.2.10\nport 2222\ncanonicalizehostname false\n"
@@ -54,7 +202,7 @@ class M19BForcedSSHProofTests(unittest.TestCase):
         proof = load_proof_module()
         public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest proof@example"
         command = (
-            "/usr/bin/docker exec -i --user 65532:65532 "
+            "/usr/bin/docker --context default exec -i --user 65532:65532 "
             + "9" * 64
             + " /usr/local/bin/magic-glass-box-remote-runner invoke "
             "--config /etc/magic-glass-box/remote-runner.json"
@@ -71,6 +219,21 @@ class M19BForcedSSHProofTests(unittest.TestCase):
             + command
             + '" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest '
             "mgb-m19b3-proof-12345678\n",
+        )
+        rootless_command = (
+            "/usr/bin/docker --context rootless exec -i --user 65532:65532 "
+            + "9" * 64
+            + " /usr/local/bin/magic-glass-box-remote-runner invoke "
+            "--config /etc/magic-glass-box/remote-runner.json"
+        )
+        self.assertIn(
+            f'command="{rootless_command}"',
+            proof.forced_key_entry(
+                public_key,
+                forced_command=rootless_command,
+                marker="mgb-m19b3-proof-12345678",
+                expiry="20261115060000Z",
+            ),
         )
 
         for invalid_command in (command + '"', command + "\n/bin/sh"):
@@ -180,6 +343,18 @@ class M19BForcedSSHProofTests(unittest.TestCase):
         self.assertEqual(config["state_directory"], "/srv/mgb/proof-12345678")
         self.assertNotIn("socket_group", config)
 
+        rootless_config = json.loads(
+            proof.appliance_config(
+                controller_image_id=image_id,
+                state_identity=state_identity,
+                socket_group=0,
+                state_directory="/srv/mgb/proof-12345678",
+                engine_mode="rootless",
+            )
+        )
+        self.assertEqual(rootless_config["deployment"]["engine_mode"], "rootless")
+        self.assertIs(rootless_config["deployment"]["accept_host_authority"], False)
+
         runner_identity = {
             "recipes": [
                 {
@@ -252,6 +427,19 @@ class M19BForcedSSHProofTests(unittest.TestCase):
             command,
         )
         self.assertNotIn("exec", command)
+
+        rootless = proof._create_controller_arguments(
+            names=names,
+            image="magic-glass-box/remote-runner:m19b-dev",
+            socket_group=0,
+            socket_source="/run/user/1001/docker.sock",
+            state_directory="/srv/mgb/proof-12345678",
+        )
+        self.assertEqual(rootless[rootless.index("--group-add") + 1], "0")
+        self.assertIn(
+            "type=bind,src=/run/user/1001/docker.sock,dst=/var/run/docker.sock",
+            rootless,
+        )
 
         class RecordingAdmin:
             def __init__(self) -> None:
