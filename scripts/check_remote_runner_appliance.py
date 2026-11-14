@@ -184,16 +184,24 @@ def prove(image: str) -> dict[str, object]:
                 "no-new-privileges",
                 "--user",
                 "65532:65532",
+                "--group-add",
+                "0",
                 "--cpus",
                 "2.000",
                 "--memory",
                 "536870912",
                 "--pids-limit",
                 "128",
+                "--restart",
+                "unless-stopped",
+                "--log-driver",
+                "none",
                 "--mount",
                 f"type=volume,src={config_volume},dst=/etc/magic-glass-box,readonly",
                 "--mount",
                 f"type=volume,src={state_volume},dst=/var/lib/magic-glass-box",
+                "--mount",
+                "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock",
                 image,
             ]
         )
@@ -248,20 +256,49 @@ def prove(image: str) -> dict[str, object]:
         )
         if not isinstance(observed, dict) or observed.get("status") != "configured":
             raise ProofError("runner inspection is invalid")
-        runner = observed.get("runner")
-        deployment = runner.get("deployment") if isinstance(runner, dict) else None
-        if (
-            not isinstance(deployment, dict)
-            or deployment.get("controller_image_id") != controller_image_id
-            or deployment.get("engine_mode") != "host_authority"
-            or deployment.get("host_authority_accepted") is not True
-            or deployment.get("state_identity") != state_identity
-        ):
-            raise ProofError("runner deployment identity does not match")
+        forced_user_engine = exact_json(
+            docker(
+                [
+                    "exec",
+                    "--interactive",
+                    "--user",
+                    "65532:65532",
+                    controller_id,
+                    "/usr/bin/docker",
+                    "info",
+                    "--format",
+                    "{{json .}}",
+                ]
+            ),
+            subject="forced-user Docker engine inspection",
+        )
+        if not isinstance(forced_user_engine, dict) or not forced_user_engine.get("ID"):
+            raise ProofError("forced-user Docker engine inspection is invalid")
+        deployment = exact_json(
+            docker(
+                [
+                    "exec",
+                    "--interactive",
+                    controller_id,
+                    "/usr/local/bin/magic-glass-box-remote-appliance",
+                    "inspect",
+                    "--config",
+                    "/etc/magic-glass-box/remote-runner.json",
+                    "--container-id",
+                    controller_id,
+                ]
+            ),
+            subject="appliance deployment inspection",
+        )
+        if not isinstance(deployment, dict):
+            raise ProofError("appliance deployment inspection is invalid")
+        if deployment["state_identity"] != state_identity:
+            raise ProofError("runner state identity does not match")
         return {
             "controller_image_id": controller_image_id,
             "deployment_sha256": deployment["deployment_sha256"],
             "engine_mode": deployment["engine_mode"],
+            "inspection_sha256": deployment["inspection_sha256"],
             "network": "none",
             "read_only_root": True,
             "runtime_user": "65532:65532",

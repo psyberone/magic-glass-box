@@ -3402,7 +3402,7 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A is complete, with M19B next**
+**Status: active; M19A is complete and M19B checkpoint 2 is implemented**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3521,6 +3521,27 @@ deployment authority is at 100% coverage and its focused mutation campaign
 killed 134 of 149 mutants (89.93%). The 15 survivors are diagnostic exception
 text substitutions or behaviorally equivalent encoding/canonicalization
 changes.
+
+Checkpoint 2 is implemented. The image now includes an operator-side
+`magic-glass-box-remote-appliance inspect` entrypoint which accepts one exact
+controller ID, performs only fixed bounded `docker container inspect` and
+`docker info` reads, and verifies the live controller's immutable image,
+entrypoint, numeric user, hardening flags, resource limits, restart/logging
+policy, exact mount set, signed runner deployment, and declared Docker engine
+mode. Its canonical non-secret result binds those facts to the literal
+`docker exec -i --user 65532:65532 <exact-id> ... invoke` forced command and an
+inspection digest. The retained local host-authority proof enters through the
+configured numeric user and consumes this exact inspector. The serial gate
+passes 1,844 tests at 86% aggregate branch-aware coverage, with 100% for the
+deployment authority and 97% for its CLI. Focused mutation killed 931 of 1,027
+mutants (90.65%); surviving mutations are diagnostic text or behaviorally
+equivalent validation/encoding forms.
+
+This is not yet the forced-SSH checkpoint or the milestone exit. Installation
+of the dedicated forced key, proof that caller command text is ignored,
+fail-closed remote substitution/stoppage, remote restart/reconciliation, the
+full M15 operation matrix, job isolation, and preferred rootless-engine proof
+remain.
 
 - Pin the forced command to `docker exec -i` against one exact controller
   container ID and one fixed runner entrypoint. Ignore caller command text,

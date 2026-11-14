@@ -727,10 +727,12 @@ docker build --file docker/remote-runner-appliance.Dockerfile \
 make live-remote-appliance
 ```
 
-This starts the exact image as a non-root, read-only, networkless controller
-and verifies its immutable deployment identity. It is not yet the forced-SSH
-remote acceptance proof; the M15 host-installed runner remains the accepted
-remote deployment until that proof passes. See
+This starts the exact image as a non-root, read-only, networkless controller,
+uses the configured numeric user to inspect its Docker engine, and binds the
+live controller policy and immutable deployment identity to a literal forced
+command. It is not yet the forced-SSH remote acceptance proof; the M15
+host-installed runner remains the accepted remote deployment until that proof
+passes. See
 [docs/containerized-runner-appliance.md](docs/containerized-runner-appliance.md).
 
 The GitHub reference provider has a separate destructive proof. It requires a

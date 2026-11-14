@@ -1,8 +1,8 @@
 # Containerized remote runner appliance
 
-**Status: active Milestone 19B. Checkpoint 1 packages and locally proves the
-controller image and deployment-identity contract; forced-SSH deployment and
-the complete remote acceptance proof remain.**
+**Status: active Milestone 19B. Checkpoint 2 binds a live controller, Docker
+engine, deployment identity, and literal forced command; forced-SSH deployment
+and the complete remote acceptance proof remain.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -59,7 +59,7 @@ An appliance-backed SSH controller requires:
    fixed command equivalent to:
 
    ```text
-   /usr/bin/docker exec -i --user 65532:65532 <exact-container-id> /usr/local/bin/mgb-runner invoke
+   /usr/bin/docker exec -i --user 65532:65532 <exact-container-id> /usr/local/bin/magic-glass-box-remote-runner invoke --config /etc/magic-glass-box/remote-runner.json
    ```
 
 5. An inspected deployment identity registered with the MGB execution
@@ -187,3 +187,40 @@ coverage. The isolated deployment-authority module is at 100% coverage; a
 focused mutation pass killed 134 of 149 mutants (89.93%), with the 15 survivors
 limited to diagnostic exception text or behaviorally equivalent encoding and
 canonicalization changes.
+
+## Implemented checkpoint 2
+
+The second checkpoint turns the deployment identity into an operator-side
+admission check. `magic-glass-box-remote-appliance inspect` accepts one exact
+64-character controller ID and performs only two fixed, bounded Docker reads:
+
+```text
+/usr/bin/docker container inspect <exact-container-id>
+/usr/bin/docker info --format {{json .}}
+```
+
+It rejects a missing, stopped, substituted, or image-drifted controller. The
+inspection independently verifies the numeric image user and entrypoint,
+read-only root, disabled network, dropped capabilities, no-new-privileges,
+resource limits, restart and logging policy, exact three-mount policy, engine
+mode, and the controller-reported signed deployment identity. Protocol and
+schema versions must be integers rather than merely values that compare equal
+to integers. The result is a canonical non-secret document binding the
+controller image and ID, configuration/deployment/state identities, engine
+identity and mode, protocol version, and the literal forced command. Its own
+digest makes later substitution detectable.
+
+The retained local proof now runs that inspector inside the exact controller
+image and proves the configured numeric forced user can reach the explicitly
+accepted host-authority engine. The serial gate passes 1,844 tests at 86%
+aggregate branch-aware coverage; the deployment-authority module is at 100%
+and its CLI is at 97%. A survivor-driven focused mutation campaign killed 931
+of 1,027 mutants (90.65%); the remaining mutations are diagnostic text changes
+or behaviorally equivalent validation/UTF-8 forms.
+
+This checkpoint still does not install or exercise an OpenSSH forced key. It
+does not prove that caller command text is ignored over SSH, remote
+missing/stopped/substituted behavior, rootless-engine deployment, restart and
+reconciliation on the remote host, the full M15 operation matrix, or
+job-to-job isolation. Those remain explicit milestone work; the host-installed
+M15 runner remains the accepted remote deployment meanwhile.

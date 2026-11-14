@@ -147,8 +147,11 @@ magic-glass-box-remote-runner inspect \
 Milestone 19B also provides an in-progress appliance deployment. Its schema-2
 example is `examples/remote-runner-appliance-config.json`, and
 `docker/remote-runner-appliance.Dockerfile` builds the pinned controller image.
-`make live-remote-appliance` proves the local image/identity checkpoint. Until
-the forced-SSH and full remote proof in
+`magic-glass-box-remote-appliance inspect --container-id <exact-id>` binds the
+live controller, engine, deployment identity, and literal forced command using
+only fixed bounded Docker reads. `make live-remote-appliance` proves those
+local image/identity checks in explicit host-authority mode. Until the
+forced-SSH and full remote proof in
 `docs/containerized-runner-appliance.md` pass, the host-installed deployment
 above remains the accepted remote implementation.
 

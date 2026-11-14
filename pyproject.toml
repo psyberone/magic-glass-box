@@ -32,6 +32,7 @@ magic-glass-box-github-provider = "magic_glass_box.github_provider_cli:main"
 magic-glass-box-jira-provider = "magic_glass_box.jira_provider_cli:main"
 magic-glass-box-openai-connector = "magic_glass_box.openai_chatgpt_cli:main"
 magic-glass-box-remote-runner = "magic_glass_box.remote_runner:main"
+magic-glass-box-remote-appliance = "magic_glass_box.remote_appliance_cli:main"
 magic-glass-box-worker = "magic_glass_box.worker_transport:main"
 
 [tool.setuptools]
