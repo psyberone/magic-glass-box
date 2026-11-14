@@ -19,7 +19,13 @@ from .domain import (
     ProjectContext,
     RunState,
 )
-from .executor import SandboxPlan, SandboxRequest, SandboxResult
+from .executor import (
+    SandboxPlan,
+    SandboxRequest,
+    SandboxResult,
+    WorkerStorageAuthority,
+    WorkerStoragePlan,
+)
 from .gateway import GatewayEndpoint
 from .results import CapturedResult, WorkspaceResultStore
 from .runtime import RuntimeAdapterRegistry, default_runtime_adapters
@@ -38,6 +44,7 @@ class SandboxExecutor(Protocol):
         request: SandboxRequest,
         *,
         before_start: Callable[[SandboxPlan, str], None] | None = None,
+        worker_storage: WorkerStorageAuthority | None = None,
     ) -> SandboxResult: ...
 
     def cleanup_run(self, run_id: str) -> int: ...
@@ -106,6 +113,29 @@ class CandidateReviewWorkspaceProvider(Protocol):
     def prepare_candidate(
         self, run_id: str, candidate_id: str
     ) -> PreparedWorkspace: ...
+
+
+class RunWorkerStorageLifecycle(Protocol):
+    def reserve(
+        self, attempt_id: str, profile: AgentProfileSpec
+    ) -> WorkerStorageAuthority | None: ...
+
+    def activate(
+        self,
+        authority: WorkerStorageAuthority,
+        plan: WorkerStoragePlan,
+        *,
+        container_id: str,
+        image_id: str,
+    ) -> dict[str, Any]: ...
+
+    def release_attempt(
+        self,
+        attempt_id: str,
+        *,
+        evidence: Mapping[str, object] | None,
+        reason: str,
+    ) -> dict[str, Any] | None: ...
 
 
 class CandidateReviewWorkspaces:
@@ -285,6 +315,7 @@ class RunCoordinator:
         heartbeat_interval: float = 15.0,
         runtime_adapters: RuntimeAdapterRegistry | None = None,
         candidate_workspaces: CandidateReviewWorkspaceProvider | None = None,
+        worker_storage_lifecycle: RunWorkerStorageLifecycle | None = None,
     ):
         if (
             isinstance(lease_seconds, bool)
@@ -315,6 +346,7 @@ class RunCoordinator:
             default_runtime_adapters()
         )
         self.candidate_workspaces = candidate_workspaces
+        self.worker_storage_lifecycle = worker_storage_lifecycle
 
     def execute(
         self,
@@ -373,10 +405,16 @@ class RunCoordinator:
         running_attempt: dict[str, Any] | None = None
         prepared: PreparedWorkspace | None = None
         started_container: tuple[SandboxPlan, str] | None = None
+        storage_authority: WorkerStorageAuthority | None = None
+        storage_evidence: Mapping[str, object] | None = None
         try:
             try:
                 context = ProjectContext.from_mapping(inputs["context"])
                 profile = AgentProfileSpec.from_mapping(inputs["profile"])
+                if self.worker_storage_lifecycle is not None:
+                    storage_authority = self.worker_storage_lifecycle.reserve(
+                        attempt["id"], profile
+                    )
                 review_candidate_id = inputs["review_candidate_id"]
                 change_candidate_id = inputs["change_candidate_id"]
                 advisory_assignment = inputs["advisory_assignment"]
@@ -468,6 +506,20 @@ class RunCoordinator:
 
                 def before_start(plan: SandboxPlan, container_id: str) -> None:
                     nonlocal running_attempt, started_container
+                    if storage_authority is not None:
+                        if (
+                            self.worker_storage_lifecycle is None
+                            or plan.worker_storage is None
+                        ):
+                            raise RunOrchestrationError(
+                                "sandbox omitted admitted worker storage"
+                            )
+                        self.worker_storage_lifecycle.activate(
+                            storage_authority,
+                            plan.worker_storage,
+                            container_id=container_id,
+                            image_id=plan.image_id,
+                        )
                     if gateway_directory is not None:
                         assert self.gateway_manager is not None
                         self.gateway_manager.attach_delivery(
@@ -490,7 +542,22 @@ class RunCoordinator:
                         image_id=plan.image_id,
                     )
 
-                result = self.executor.execute(request, before_start=before_start)
+                if storage_authority is None:
+                    result = self.executor.execute(
+                        request,
+                        before_start=before_start,
+                    )
+                else:
+                    result = self.executor.execute(
+                        request,
+                        before_start=before_start,
+                        worker_storage=storage_authority,
+                    )
+                storage_evidence = result.worker_storage_evidence
+                if storage_authority is not None and storage_evidence is None:
+                    raise RunOrchestrationError(
+                        "sandbox omitted admitted worker storage evidence"
+                    )
                 if running_attempt is None or started_container is None:
                     raise RunOrchestrationError(
                         "sandbox executor returned before recording container start"
@@ -517,6 +584,7 @@ class RunCoordinator:
                     workspace=None if prepared is None else prepared.path,
                     capture_result=running_attempt is not None,
                     monitor=monitor,
+                    storage_evidence=storage_evidence,
                 )
 
             try:
@@ -530,6 +598,7 @@ class RunCoordinator:
                     workspace=prepared.path,
                     capture_result=True,
                     monitor=monitor,
+                    storage_evidence=storage_evidence,
                 )
 
             try:
@@ -542,6 +611,7 @@ class RunCoordinator:
                     interrupted=False,
                     include_executor=True,
                     capture_error_code=self._exception_code(exc),
+                    storage_evidence=storage_evidence,
                 )
                 error = RunOrchestrationError(
                     "result capture incomplete; attempt failed without a result and "
@@ -560,9 +630,23 @@ class RunCoordinator:
                     workspace=prepared.path,
                     capture_result=False,
                     monitor=monitor,
+                    storage_evidence=storage_evidence,
                 )
 
-            cleanup_failures = self._cleanup(run_id)
+            current_attempt = self.database.get_run_attempt(attempt["id"])
+            release_reason = (
+                "cancelled"
+                if current_attempt["cancel_requested_at"] is not None
+                else "completed"
+                if completion.exit_code == 0
+                else "failed"
+            )
+            cleanup_failures = self._cleanup(
+                run_id,
+                storage_attempt_id=attempt["id"],
+                storage_evidence=storage_evidence,
+                storage_reason=release_reason,
+            )
             if cleanup_failures:
                 self._raise_cleanup_incomplete(cleanup_failures)
             try:
@@ -575,6 +659,7 @@ class RunCoordinator:
                     workspace=None,
                     capture_result=False,
                     monitor=monitor,
+                    storage_evidence=storage_evidence,
                 )
             monitor.close()
             try:
@@ -587,6 +672,7 @@ class RunCoordinator:
                     workspace=None,
                     capture_result=False,
                     monitor=monitor,
+                    storage_evidence=storage_evidence,
                 )
 
             try:
@@ -638,11 +724,16 @@ class RunCoordinator:
         include_executor: bool = True,
         include_gateway: bool = True,
         include_workspace: bool = True,
+        storage_attempt_id: str | None = None,
+        storage_evidence: Mapping[str, object] | None = None,
+        storage_reason: str = "failed",
     ) -> list[BaseException]:
         failures: list[BaseException] = []
+        executor_cleaned = not include_executor
         if include_executor:
             try:
                 self.executor.cleanup_run(run_id)
+                executor_cleaned = True
             except BaseException as exc:
                 failures.append(exc)
         if include_gateway and self.gateway_manager is not None:
@@ -653,6 +744,19 @@ class RunCoordinator:
         if include_workspace:
             try:
                 self.workspaces.cleanup(run_id)
+            except BaseException as exc:
+                failures.append(exc)
+        if (
+            executor_cleaned
+            and storage_attempt_id is not None
+            and self.worker_storage_lifecycle is not None
+        ):
+            try:
+                self.worker_storage_lifecycle.release_attempt(
+                    storage_attempt_id,
+                    evidence=storage_evidence,
+                    reason=storage_reason,
+                )
             except BaseException as exc:
                 failures.append(exc)
         return failures
@@ -716,6 +820,7 @@ class RunCoordinator:
         interrupted: bool,
         include_executor: bool,
         capture_error_code: str,
+        storage_evidence: Mapping[str, object] | None = None,
     ) -> dict[str, Any]:
         logger.warning(
             "result capture failed run_id=%s attempt_id=%s error_code=%s",
@@ -727,6 +832,9 @@ class RunCoordinator:
             run_id,
             include_executor=include_executor,
             include_workspace=False,
+            storage_attempt_id=attempt_id,
+            storage_evidence=storage_evidence,
+            storage_reason="failed",
         )
         if cleanup_failures:
             error = RunOrchestrationError(
@@ -759,6 +867,7 @@ class RunCoordinator:
         workspace: Path | None,
         capture_result: bool,
         monitor: _AttemptLeaseMonitor,
+        storage_evidence: Mapping[str, object] | None = None,
     ) -> None:
         if workspace is not None:
             try:
@@ -774,6 +883,7 @@ class RunCoordinator:
                     interrupted=False,
                     include_executor=True,
                     capture_error_code=self._exception_code(exc),
+                    storage_evidence=storage_evidence,
                 )
                 error = RunOrchestrationError(
                     "result capture incomplete; attempt failed without a result and "
@@ -786,7 +896,17 @@ class RunCoordinator:
                 )
                 error.add_note(f"result staging failed: {type(exc).__name__}")
                 raise error from exc
-        cleanup_failures = self._cleanup(run_id)
+        current_attempt = self.database.get_run_attempt(attempt_id)
+        cleanup_failures = self._cleanup(
+            run_id,
+            storage_attempt_id=attempt_id,
+            storage_evidence=storage_evidence,
+            storage_reason=(
+                "cancelled"
+                if current_attempt["cancel_requested_at"] is not None
+                else "failed"
+            ),
+        )
         if cleanup_failures:
             try:
                 self._raise_cleanup_incomplete(cleanup_failures)
@@ -832,6 +952,8 @@ class RunCoordinator:
                     run_id,
                     include_gateway=False,
                     include_workspace=False,
+                    storage_attempt_id=active_attempt["id"],
+                    storage_reason="reconciled",
                 )
                 if removed:
                     failures.extend((run_id, failure) for failure in removed)

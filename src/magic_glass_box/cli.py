@@ -66,6 +66,10 @@ from .service_sidecar import (
 )
 from .state_backup import StateBackup
 from .supervision import Supervisor, SupervisorError
+from .worker_storage_lifecycle import (
+    WorkerStorageLifecycle,
+    WorkerStorageLifecycleError,
+)
 from .worker_transport import WorkerTransportError
 from .workflow_closeout import WorkflowCloseoutDeclaration
 from .workflow_director import WorkflowDirector
@@ -324,6 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=_history_limit,
         default=25,
         help="terminal runs to include in addition to every active run (0-500)",
+    )
+    control_room_serve.add_argument(
+        "--worker-storage-pool",
+        help="enforce profile-pinned byte and inode demand through this pool",
     )
     control_room_serve.add_argument(
         "--allow-unenforced-worker-storage",
@@ -1185,6 +1193,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="override the pinned profile's runtime adapter for this attempt",
     )
     run_execute.add_argument(
+        "--worker-storage-pool",
+        help="enforce profile-pinned byte and inode demand through this pool",
+    )
+    run_execute.add_argument(
         "--allow-unenforced-worker-storage",
         action="store_true",
         help=(
@@ -1250,6 +1262,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
         default="WARNING",
         help="stderr diagnostic level (default: %(default)s)",
+    )
+    supervisor_run.add_argument(
+        "--worker-storage-pool",
+        help="enforce profile-pinned byte and inode demand through this pool",
     )
     supervisor_run.add_argument(
         "--allow-unenforced-worker-storage",
@@ -1594,6 +1610,7 @@ def _build_run_coordinator(
     run_timeout: float | None = DEFAULT_RUN_TIMEOUT_SECONDS,
     result_store: WorkspaceResultStore | None = None,
     allow_unenforced_worker_storage: bool = False,
+    worker_storage_pool: str | None = None,
 ) -> RunCoordinator:
     workspaces = WorkspaceManager(
         control.database.path.parent / "workspaces",
@@ -1619,6 +1636,10 @@ def _build_run_coordinator(
         ),
         retained_results,
         candidate_workspaces=candidate_workspaces,
+        worker_storage_lifecycle=WorkerStorageLifecycle(
+            control.database,
+            pool_name=worker_storage_pool,
+        ),
     )
 
 
@@ -2728,6 +2749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_unenforced_worker_storage=getattr(
                     args, "allow_unenforced_worker_storage", False
                 ),
+                worker_storage_pool=getattr(args, "worker_storage_pool", None),
             )
         elif args.command == "run" and args.run_command == "cancel":
 
@@ -2745,6 +2767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 control,
                 result_store=result_store,
                 allow_unenforced_worker_storage=args.allow_unenforced_worker_storage,
+                worker_storage_pool=args.worker_storage_pool,
             )
         elif args.command == "supervisor" and args.supervisor_command == "run":
             result_store = _build_result_store(control)
@@ -2753,6 +2776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 run_timeout=args.run_timeout,
                 result_store=result_store,
                 allow_unenforced_worker_storage=args.allow_unenforced_worker_storage,
+                worker_storage_pool=args.worker_storage_pool,
             )
         elif args.command == "result":
             result_store = _build_result_store(control)
@@ -2818,6 +2842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         SupervisorError,
         StorageError,
         ValidationError,
+        WorkerStorageLifecycleError,
         WorkerTransportError,
         WorkspaceError,
     ) as exc:

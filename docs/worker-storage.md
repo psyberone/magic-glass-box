@@ -1,7 +1,6 @@
 # Worker storage authority
 
-**Status: M19A.1 authority ledger and M19A.2 reference Docker transport
-implemented; durable activation/release and milestone proof remain M19A.3**
+**Status: implemented and proven in M19A**
 
 Worker-writable storage is an untrusted boundary. A worker may create many
 paths, fill files, delete the seed tree, or leave malformed output. MGB must
@@ -35,6 +34,14 @@ magic-glass-box worker-storage pool-add local-tmpfs \
 
 magic-glass-box worker-storage pool-show local-tmpfs
 magic-glass-box worker-storage pool-list
+```
+
+Name that deployment authority whenever a process may launch workers:
+
+```console
+magic-glass-box run execute run_<id> --worker-storage-pool local-tmpfs
+magic-glass-box supervisor run --worker-storage-pool local-tmpfs
+magic-glass-box control-room serve --worker-storage-pool local-tmpfs
 ```
 
 Pool capacity is aggregate admission authority, not a measurement of free host
@@ -83,20 +90,50 @@ executable bits) and are never exported. Unsafe paths, symlink graphs, file
 types, portable aliases, changed-during-read files, malformed archives, and
 over-limit trees fail closed.
 
-Development checks on 2026-11-13 used the real local Docker daemon. They
-verified complete deletion/change/addition export, rejection at exactly
+## Durable lifecycle and restart recovery
+
+The coordinator reserves the profile's exact demand before container creation.
+Its pre-start callback durably activates that reservation with the concrete
+container, image, workspace partition, and optional gateway-request partition;
+the container cannot start if that binding fails. A normal stopped-worker
+export supplies an exact bounded measurement. MGB removes every labeled
+container first, then releases the reservation with the normalized completion,
+failure, or cancellation reason.
+
+If cleanup cannot be proven, the attempt and reservation stay active. A
+replacement coordinator ignores a live ownership lease. After expiry it claims
+the attempt, removes every labeled container, and only then releases capacity.
+When the original process died before returning stopped-worker evidence, the
+release records the reservation maxima and marks the immutable event
+`measurement_kind: upper_bound`; it does not present a guess as measured use.
+Reserved capacity that never reached container activation releases as the exact
+zero measurement. Release is idempotent under an optimistic concurrent winner.
+
+Profiles that declare `worker_storage` never silently fall back. A missing,
+revoked, exhausted, or unavailable pool fails the run before worker start even
+when `--allow-unenforced-worker-storage` is present. That option exists only for
+legacy profiles without declared demand in unsupported development settings.
+
+Transport development checks on 2026-11-13 used the real local Docker daemon.
+They verified complete deletion/change/addition export, rejection at exactly
 16,777,216 allocated workspace bytes, inode exhaustion after the tmpfs root plus
 127 entries consumed a 128-inode mount, cleanup of a process that escaped its
 parent's process group, and a gateway split of 12 MiB/120 inodes plus
-4 MiB/eight inodes with a relayed committed request. These checks prove the
-transport, not the durable lifecycle.
+4 MiB/eight inodes with a relayed committed request.
 
-## Checkpoint boundary
+The retained M19A.3 proof (`make live-worker-storage`) then exercised the whole
+ledger/coordinator/transport path. A real quota-backed worker retained its
+result; a byte-filling worker stopped at 16,773,125 measured bytes under a
+16 MiB mount; an inode-filling worker stopped at 127 measured entries under a
+128-inode mount; and two simultaneous exact-pool requests produced one success
+and one capacity refusal. A separate coordinator was hard-killed with an active
+container. Reconciliation left its live lease and reservation untouched, then
+after expiry removed the container and released the full reservation as an
+`upper_bound` measurement. No container or reserved capacity remained.
 
-M19A.1 supplies accounting authority and M19A.2 consumes an exact authority in
-the reference executor. The checked-in CLI/service path does not yet acquire,
-activate, release, or reconcile that reservation around execution. It therefore
-still cannot remove `--allow-unenforced-worker-storage` from existing live
-harnesses or claim the milestone exit. M19A.3 owns that wiring and the retained
-exhaustion, concurrency, crash, cleanup, and restart proof. In particular,
-reconciliation must never release capacity belonging to another live worker.
+The serial quality gate passed 1,825 tests with 86% branch-aware coverage
+overall, 100% for the lifecycle policy, and 94% for the storage ledger. The
+focused lifecycle mutation campaign killed 260 of 280 mutants (92.86%). The 20
+survivors were audited exception-message substitutions; authority comparisons,
+partition selection, concurrent-winner checks, zero/max measurement bounds, and
+release identity were all killed.

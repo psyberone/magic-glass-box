@@ -4396,6 +4396,8 @@ class CLITests(unittest.TestCase):
                     "run_" + "1" * 32,
                     "--runtime-adapter",
                     "codex",
+                    "--worker-storage-pool",
+                    "local-tmpfs",
                     "--allow-unenforced-worker-storage",
                 ],
                 (
@@ -4469,6 +4471,7 @@ class CLITests(unittest.TestCase):
             call for call in build_calls if call.kwargs.get("run_timeout") is not None
         )
         self.assertTrue(execute_build.kwargs["allow_unenforced_worker_storage"])
+        self.assertEqual(execute_build.kwargs["worker_storage_pool"], "local-tmpfs")
 
     def test_queued_run_cancellation_does_not_construct_docker_runtime(self) -> None:
         class QueuedRunControl(FakeControlPlane):
@@ -4584,6 +4587,8 @@ class CLITests(unittest.TestCase):
                     "0",
                     "--history-limit",
                     "3",
+                    "--worker-storage-pool",
+                    "local-tmpfs",
                     "--allow-unenforced-worker-storage",
                 ]
             )
@@ -4594,6 +4599,7 @@ class CLITests(unittest.TestCase):
             control,
             result_store=result_store.return_value,
             allow_unenforced_worker_storage=True,
+            worker_storage_pool="local-tmpfs",
         )
         serve.assert_called_once()
         served_args = serve.call_args.args[0]
@@ -4718,6 +4724,8 @@ class CLITests(unittest.TestCase):
                     "90",
                     "--action-timeout",
                     "120",
+                    "--worker-storage-pool",
+                    "local-tmpfs",
                     "--allow-unenforced-worker-storage",
                 ]
             )
@@ -4729,6 +4737,7 @@ class CLITests(unittest.TestCase):
             run_timeout=90.0,
             result_store=result_store.return_value,
             allow_unenforced_worker_storage=True,
+            worker_storage_pool="local-tmpfs",
         )
         serve.assert_called_once_with(mock.ANY, control, coordinator)
         self.assertEqual(serve.call_args.args[0].action_timeout, 120.0)
@@ -5772,12 +5781,17 @@ class CLITests(unittest.TestCase):
             mock.patch(
                 "magic_glass_box.cli.RunCoordinator", return_value=coordinator
             ) as coordinator_type,
+            mock.patch(
+                "magic_glass_box.cli.WorkerStorageLifecycle",
+                return_value="storage-lifecycle",
+            ) as storage_lifecycle_type,
         ):
             result = _build_run_coordinator(
                 control,
                 run_timeout=90,
                 result_store=result_store,
                 allow_unenforced_worker_storage=True,
+                worker_storage_pool="local-tmpfs",
             )
 
         self.assertIs(result, coordinator)
@@ -5797,6 +5811,10 @@ class CLITests(unittest.TestCase):
             result_store,
             candidate_store,
         )
+        storage_lifecycle_type.assert_called_once_with(
+            control.database,
+            pool_name="local-tmpfs",
+        )
         coordinator_type.assert_called_once_with(
             control.database,
             executor,
@@ -5804,6 +5822,7 @@ class CLITests(unittest.TestCase):
             gateway,
             result_store,
             candidate_workspaces=candidate_workspaces,
+            worker_storage_lifecycle="storage-lifecycle",
         )
 
     def test_emit_has_stable_readable_json(self) -> None:

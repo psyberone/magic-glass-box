@@ -660,8 +660,13 @@ class DockerExecutor:
         self.allow_unenforced_worker_storage = allow_unenforced_worker_storage
 
     def _admit_worker_storage(
-        self, request: SandboxRequest
+        self,
+        request: SandboxRequest,
+        authority: WorkerStorageAuthority | None = None,
     ) -> WorkerStorageAuthority | None:
+        if authority is not None:
+            _worker_storage_plan(request, authority, uid=self.uid, gid=self.gid)
+            return authority
         host_writable = (
             request.profile.workspace_mode is WorkspaceMode.COPY_ON_WRITE
             or request.gateway_directory is not None
@@ -694,8 +699,9 @@ class DockerExecutor:
         request: SandboxRequest,
         *,
         before_start: Callable[[SandboxPlan, str], None] | None = None,
+        worker_storage: WorkerStorageAuthority | None = None,
     ) -> SandboxResult:
-        storage_authority = self._admit_worker_storage(request)
+        storage_authority = self._admit_worker_storage(request, worker_storage)
         image = self.engine.inspect_image(request.profile.image)
         if image.declared_volumes:
             raise ExecutionError(

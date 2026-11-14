@@ -24,5 +24,9 @@
   "provider_invocation_limit": 64,
   "runtime_adapter": "codex",
   "runtime_provider_grant": "openai-main",
+  "worker_storage": {
+    "max_bytes": 536870912,
+    "max_inodes": 32768
+  },
   "workspace_mode": "copy_on_write"
 }

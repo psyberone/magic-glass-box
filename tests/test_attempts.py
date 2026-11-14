@@ -183,6 +183,13 @@ class RunAttemptTests(unittest.TestCase):
         self.assertIsNone(reservation["enforcement"])
         self.assertNotIn("enforcement_json", reservation)
         self.assertEqual(
+            self.database.find_worker_storage_reservation(first_attempt["id"]),
+            reservation,
+        )
+        self.assertIsNone(
+            self.database.find_worker_storage_reservation(second_attempt["id"])
+        )
+        self.assertEqual(
             self.database.reserve_worker_storage(
                 pool_name=pool["name"],
                 attempt_id=first_attempt["id"],
@@ -513,6 +520,15 @@ class RunAttemptTests(unittest.TestCase):
                 measured_bytes=0,
                 measured_inodes=0,
                 reason="guessed",
+            )
+        with self.assertRaisesRegex(ValidationError, "measurement kind"):
+            self.database.release_worker_storage(
+                reservation["id"],
+                expected_version=active["version"],
+                measured_bytes=0,
+                measured_inodes=0,
+                reason="failed",
+                measurement_kind="estimated",
             )
         released = self.database.release_worker_storage(
             reservation["id"],

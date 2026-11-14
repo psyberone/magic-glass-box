@@ -284,6 +284,15 @@ class WorkerStorage:
             )
         return self._reservation_dict(row)
 
+    def find_worker_storage_reservation(self, attempt_id: str) -> dict[str, Any] | None:
+        attempt_id = require_string(attempt_id, field="attempt_id", max_bytes=64)
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT id FROM worker_storage_reservations WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        return None if row is None else self.get_worker_storage_reservation(row["id"])
+
     def reserve_worker_storage(
         self,
         *,
@@ -458,6 +467,7 @@ class WorkerStorage:
         measured_bytes: int,
         measured_inodes: int,
         reason: str,
+        measurement_kind: str | None = None,
     ) -> dict[str, Any]:
         reservation_id = require_string(
             reservation_id, field="reservation_id", max_bytes=64
@@ -465,6 +475,8 @@ class WorkerStorage:
         expected_version = _positive_version(expected_version, field="expected_version")
         if not isinstance(reason, str) or reason not in WORKER_STORAGE_RELEASE_REASONS:
             raise ValidationError("worker storage release reason is invalid")
+        if measurement_kind not in {None, "upper_bound"}:
+            raise ValidationError("worker storage measurement kind is invalid")
         now = self.now()
         with self._connection() as connection:
             try:
@@ -523,6 +535,11 @@ class WorkerStorage:
                         "measured_inodes": measured_inodes,
                         "reason": reason,
                     }
+                    | (
+                        {}
+                        if measurement_kind is None
+                        else {"measurement_kind": measurement_kind}
+                    )
                 )
                 connection.execute(
                     "INSERT INTO worker_storage_reservation_events "

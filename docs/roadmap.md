@@ -3402,8 +3402,7 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A.1 and M19A.2 are complete, with M19A.3 next and
-M19B following**
+**Status: active; M19A is complete, with M19B next**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3450,10 +3449,31 @@ committed-request relay. The serial gate passes 1,815 tests at 86%
 branch-aware coverage. A survivor-driven focused mutation campaign killed
 1,371 of 1,640 checked mutants (83.60%); eight additional invalid-guard or
 reversed-wait mutants timed out and are not counted as kills. The freshly
-regenerated archive slice killed 65 of 76 mutants (85.53%). M19A.3 still owns
-durable reservation activation/release, restart reconciliation, and the
-retained milestone proof; this checkpoint alone does not retire the explicit
-unenforced escape.
+regenerated archive slice killed 65 of 76 mutants (85.53%). At that checkpoint,
+durable activation/release, restart reconciliation, and the retained milestone
+proof remained deliberately assigned to M19A.3.
+
+M19A.3 completed on 2026-11-13. `run execute`, the supervisor, and the control
+room now accept an explicit `--worker-storage-pool`. The coordinator reserves
+capacity before container creation, activates the concrete container/image and
+tmpfs partitions before start, and releases exact measured use only after
+labeled-container cleanup. An unstarted reservation releases as exact zero. A
+lost exact measurement releases the admitted maxima with immutable
+`measurement_kind: upper_bound` evidence. Reconciliation ignores live leases;
+after expiry it claims ownership, removes every labeled container, and only
+then releases capacity. Declared profile demand never downgrades through
+`--allow-unenforced-worker-storage`.
+
+The retained real-Docker proof completed a quota-backed result round trip,
+stopped byte and inode exhaustion within the 16 MiB/128-inode authority,
+produced one success and one refusal from simultaneous exact-pool admission,
+and hard-killed a coordinator with an active worker. A premature reconciler
+left the live lease and reservation untouched; the restart reconciler removed
+the container after expiry and released a conservative upper bound with no
+capacity leak. The serial gate passed 1,825 tests at 86% branch-aware coverage,
+including 100% for the lifecycle policy and 94% for the ledger. A
+survivor-driven focused mutation campaign killed 260 of 280 lifecycle mutants
+(92.86%); all 20 survivors were diagnostic exception-message substitutions.
 
 - Replace the interim local-executor storage escape with a quota-backed worker
   storage transport or admission controller that enforces aggregate byte and

@@ -429,16 +429,19 @@ and outcome-persistence races emit ID-only structured diagnostics.
 
 For an execution request, Magic Glass Box:
 
-1. validates the profile default or explicit attempt-level runtime adapter;
+1. validates the profile default or explicit attempt-level runtime adapter and
+   asks it for bounded argv, its explicit provider-grant route, and non-secret
+   loopback environment;
 2. atomically claims a queued run by transitioning it to `preparing`;
-3. asks the selected adapter for bounded argv, its explicit provider-grant
-   route, and non-secret loopback environment;
+3. reserves the profile's exact byte/inode demand from the configured worker
+   storage pool before preparing a workspace or creating a container;
 4. resolves the requested revision and exports only tracked Git files;
 5. records the pristine result baseline and, when the attempt pins a recovery
    checkpoint, verifies and applies it to this disposable snapshot and records
    an application receipt;
 6. validates the named authorities and opens the run-scoped gateway;
-7. resolves the image reference to an immutable digest and creates the sandbox;
+7. resolves the image reference to an immutable digest, creates the sandbox,
+   and durably activates its exact tmpfs partitions before starting it;
 8. records the commit, image, container identity, and recovery provenance
    before starting it;
 9. waits for the agent while renewing its ownership lease and polling durable
@@ -451,8 +454,8 @@ For an execution request, Magic Glass Box:
    retains none of that output;
 11. captures a bounded file-level result against the pristine baseline and
     binds its digest to the attempt;
-12. removes all labeled containers, gateway files, and the disposable snapshot;
-   and
+12. removes all labeled containers, releases the exact measured storage
+    reservation, then removes gateway files and the disposable snapshot; and
 13. records the normalized exit status and terminal state.
 
 Operational failures become audited `failed` runs only after cleanup succeeds.
@@ -465,7 +468,9 @@ cannot be proven, the run remains active so `run reconcile` can retry after the
 owner lease expires. Reconciliation finds containers by product and run-ID
 labels rather than trusting an in-memory container handle. It also recognizes
 the retired label namespace so an upgrade can clean interrupted legacy
-containers.
+containers. A live lease is never reconciled. After expiry, storage capacity is
+released only after labeled-container cleanup succeeds; lost stopped-worker
+evidence is recorded as the reservation's conservative upper bound.
 
 Workspace cleanup may restore owner permissions on directories inside the
 stopped worker's one disposable run root, without following symlinks, before

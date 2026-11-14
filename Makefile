@@ -3,7 +3,7 @@ UV ?= uv
 MUTMUT ?= "$(PYTHON)" scripts/run_mutmut.py
 MUTMUT_RUN_ARGS ?= --max-children 4
 
-.PHONY: test lint coverage mutation mutation-clean quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor
+.PHONY: test lint coverage mutation mutation-clean quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor live-worker-storage
 .PHONY: require-git
 
 require-git:
@@ -60,3 +60,6 @@ service-sidecar-test:
 
 live-supervisor:
 	PYTHONPATH=src "$(PYTHON)" scripts/check_live_supervisor.py
+
+live-worker-storage:
+	PYTHONPATH=src "$(PYTHON)" scripts/check_live_worker_storage.py

@@ -303,10 +303,14 @@ PYTHONPATH=src python3.11 -m magic_glass_box \
   --work-item wki_<id> --requested-by operator \
   --supervision-policy examples/supervision-policy.json
 PYTHONPATH=src python3.11 -m magic_glass_box \
-  supervisor run --allow-unenforced-worker-storage
+  worker-storage pool-add local-tmpfs --backend docker_tmpfs_v1 \
+  --capacity-bytes 2147483648 --capacity-inodes 131072 \
+  --created-by operator
+PYTHONPATH=src python3.11 -m magic_glass_box \
+  supervisor run --worker-storage-pool local-tmpfs
 PYTHONPATH=src python3.11 -m magic_glass_box \
   run execute run_<id> --runtime-adapter codex \
-  --allow-unenforced-worker-storage
+  --worker-storage-pool local-tmpfs
 PYTHONPATH=src python3.11 -m magic_glass_box \
   run cancel run_<id> --expected-version <version> \
   --requested-by operator --reason "Stop requested"
@@ -314,7 +318,7 @@ PYTHONPATH=src python3.11 -m magic_glass_box run reconcile
 PYTHONPATH=src python3.11 -m magic_glass_box \
   control-room show --refresh-krab
 PYTHONPATH=src python3.11 -m magic_glass_box \
-  control-room serve
+  control-room serve --worker-storage-pool local-tmpfs
 ```
 
 Agent execution has a six-hour wall-clock ceiling by default. Pass
@@ -327,15 +331,16 @@ escalation discovery (default 240; range 12 through 1,024), with fixed shares
 and durable cursors so a large category cannot starve the others across
 restarts.
 
-Worker launches fail closed by default unless a trusted embedding supplies one
-exact quota reservation. M19A.2 provides the reference Docker transport: it
-seeds a private workspace tmpfs, partitions the same reservation over the
-worker-writable gateway request mailbox, verifies the kernel-reported tmpfs
-byte/inode ceilings, and exports a stopped bounded tree without exposing either
-host path to the worker. The checked-in CLI/service path does not activate and
-release the durable reservation yet; that is M19A.3. The
-`--allow-unenforced-worker-storage` examples above therefore remain a conscious
-operator risk acceptance, not an enforcement claim.
+Worker launches fail closed by default unless the profile pins byte/inode
+demand and the operator names an active enforcement pool. The coordinator
+reserves aggregate capacity before container creation, activates the exact
+Docker tmpfs plan before start, and releases measured capacity only after every
+labeled container has been removed. Restart reconciliation waits for ownership
+lease expiry, cleans the container, and records the full reservation as an
+explicit upper bound when exact stopped-worker evidence was lost. The
+`--allow-unenforced-worker-storage` option remains only as a conspicuous legacy
+or unsupported-development escape; it never downgrades a profile that declares
+`worker_storage` and cannot support an enforcement claim.
 
 The supervision policy is optional. Omitting it keeps the run manual even when
 the supervisor service is running. Opted-in queued work, answered replacement
@@ -696,6 +701,22 @@ PYTHONPATH=src python3.11 scripts/check_live_provider_gateway.py \
 ```
 
 Use `--image` to select another local, volume-free image with Python installed.
+
+The quota-backed storage proof builds the checked-in runtime image and drives
+the complete durable lifecycle through the real local Docker daemon. It proves
+result retention, exact byte and inode exhaustion, concurrent pool admission,
+and a hard-killed coordinator whose live lease is preserved before restart
+cleanup releases a labeled conservative upper bound:
+
+```console
+docker build --tag magic-glass-box/runtime-proof:m19a3-dev \
+  --file docker/runtime-proof.Dockerfile .
+make live-worker-storage
+```
+
+The proof needs no credential and makes no provider request. See
+[docs/worker-storage.md](docs/worker-storage.md) for the authority and recovery
+contract.
 
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected

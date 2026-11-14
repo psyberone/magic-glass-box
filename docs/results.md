@@ -85,16 +85,18 @@ they changed, but the total bytes capture will hash are capped at the 512 MiB
 snapshot ceiling plus the 64 MiB change allowance.
 
 Capture and retention bounds are not themselves a hard disk quota on the live
-workspace. M19A.2's enforced Docker path instead seeds the host tree into a
+workspace. The enforced Docker path instead seeds the host tree into a
 private tmpfs, partitions one exact authority over that workspace and the
 gateway request mailbox, verifies the kernel-reported byte/inode limits, and
 exports only after the non-root worker and its descendants have stopped. The
-worker never receives the host workspace path. M19A.3 still must connect that
-transport to the durable M19A.1 reservation lifecycle. Until then,
-`--allow-unenforced-worker-storage` remains an explicit operator acceptance
-that a host-bind worker can consume more bytes or inodes while it is running
-before capture rejects its output; the option does not enforce a limit and
-cannot satisfy the milestone proof.
+worker never receives the host workspace path. The coordinator durably reserves
+and activates that exact authority, accepts the stopped-worker measurement, and
+releases it only after container cleanup. If a coordinator dies before the
+measurement returns, restart reconciliation records the admitted maxima as an
+explicit upper bound rather than guessing usage. The
+`--allow-unenforced-worker-storage` option remains an explicit operator
+acceptance for legacy profiles; it does not enforce a limit, cannot downgrade a
+declared demand, and cannot satisfy the milestone proof.
 
 Captured paths use the shared repository-path contract: UTF-8 relative POSIX
 paths, at most 4,096 bytes and 128 components, with no empty, `.`/`..`,

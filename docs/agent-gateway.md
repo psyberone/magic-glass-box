@@ -82,17 +82,19 @@ writable response path. Every live harness proves two large bidirectional
 round trips through this exact path before loading remote-provider credentials.
 
 The request files are nevertheless writable worker storage. The executor fails
-closed unless a trusted embedding supplies one exact durable reservation.
-M19A.2's reference Docker transport partitions that reservation between a
+closed unless the profile declares demand and the coordinator reserves one
+exact durable authority from the operator-selected pool. The reference Docker
+transport partitions that reservation between a
 private workspace tmpfs and a 4 MiB/eight-inode request-mailbox tmpfs. A fixed
 root helper creates the four mailbox files for the non-root worker, verifies
 the mounted kernel limits, and relays committed frames to the host manager;
-neither host path is mounted into the worker. The checked-in CLI/service path
-does not yet activate or release ledger reservations, so its current live
-harnesses still require `--allow-unenforced-worker-storage`. That flag accepts
-the physical-storage risk and cannot substitute for the M19A.3 lifecycle
-wiring. See [worker-storage.md](worker-storage.md) for the checkpoint boundary
-and [results.md](results.md) for the matching copy-on-write workspace boundary.
+neither host path is mounted into the worker. The coordinator activates the
+partition evidence before start and releases capacity only after container
+cleanup. Existing harnesses that still pass
+`--allow-unenforced-worker-storage` are explicitly exercising the legacy path;
+that flag cannot downgrade declared demand or substitute for an enforcement
+proof. See [worker-storage.md](worker-storage.md) for the lifecycle contract and
+[results.md](results.md) for the matching copy-on-write workspace boundary.
 
 A commit is a newline-terminated, canonical JSON object:
 

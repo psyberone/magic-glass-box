@@ -20,7 +20,13 @@ from magic_glass_box.domain import (
     WorkItemEnvelope,
     WorkspaceMode,
 )
-from magic_glass_box.executor import SandboxPlan, SandboxRequest, SandboxResult
+from magic_glass_box.executor import (
+    SandboxPlan,
+    SandboxRequest,
+    SandboxResult,
+    WorkerStorageAuthority,
+    WorkerStoragePlan,
+)
 from magic_glass_box.gateway import GatewayEndpoint
 from magic_glass_box.inference import InferenceConnectorSpec, InferenceGrantSpec
 from magic_glass_box.krab import KrabIdentity
@@ -31,6 +37,7 @@ from magic_glass_box.orchestration import (
 )
 from magic_glass_box.results import CapturedResult, ResultManifest
 from magic_glass_box.runtime import RuntimeAdapterError, RuntimeLaunch
+from magic_glass_box.worker_storage_lifecycle import WorkerStorageLifecycle
 from magic_glass_box.workspace import PreparedWorkspace
 
 USER_ID = "usr_" + "1" * 32
@@ -89,17 +96,63 @@ class FakeExecutor:
         self.stop_calls: list[str] = []
         self.stop_results: list[int] = []
         self.publish_calls: list[tuple[str, bytes, bytes]] = []
+        self.worker_storage_authorities: list[WorkerStorageAuthority | None] = []
         self.stopped = threading.Event()
 
-    def execute(self, request: SandboxRequest, *, before_start=None) -> SandboxResult:
+    def execute(
+        self,
+        request: SandboxRequest,
+        *,
+        before_start=None,
+        worker_storage: WorkerStorageAuthority | None = None,
+    ) -> SandboxResult:
         self.requests.append(request)
+        self.worker_storage_authorities.append(worker_storage)
         if self.execute_error is not None and not self.error_after_callback:
             raise self.execute_error
+        storage_plan = None
+        storage_evidence = None
+        if worker_storage is not None:
+            storage_plan = WorkerStoragePlan(
+                authority=worker_storage,
+                workspace_bytes=worker_storage.max_bytes,
+                workspace_inodes=worker_storage.max_inodes,
+                gateway_request_bytes=0,
+                gateway_request_inodes=0,
+                workspace_writable=True,
+                uid=os.getuid(),
+                gid=os.getgid(),
+            )
+            storage_evidence = {
+                "backend": worker_storage.backend,
+                "reservation_id": worker_storage.reservation_id,
+                "max_bytes": worker_storage.max_bytes,
+                "max_inodes": worker_storage.max_inodes,
+                "workspace_bytes": worker_storage.max_bytes,
+                "workspace_inodes": worker_storage.max_inodes,
+                "gateway_request_bytes": 0,
+                "gateway_request_inodes": 0,
+                "enforcement": {
+                    "workspace": {
+                        "filesystem": "tmpfs",
+                        "max_bytes": worker_storage.max_bytes,
+                        "max_inodes": worker_storage.max_inodes,
+                    },
+                    "gateway_request": None,
+                },
+                "seed": {"bytes": 4, "inodes": 1, "sha256": "a" * 64},
+                "measurement": {
+                    "bytes": 7,
+                    "inodes": 2,
+                    "sha256": "b" * 64,
+                },
+            }
         plan = SandboxPlan(
             request.run_id,
             "magic-glass-box-" + request.run_id.removeprefix("run_"),
             IMAGE_ID,
             (),
+            storage_plan,
         )
         if not self.skip_callback and before_start is not None:
             before_start(plan, CONTAINER_ID)
@@ -113,6 +166,7 @@ class FakeExecutor:
             IMAGE_ID,
             self.exit_code,
             self.stdout,
+            storage_evidence,
         )
 
     def cleanup_run(self, run_id: str) -> int:
@@ -357,15 +411,54 @@ class RunCoordinatorTests(unittest.TestCase):
         revision: str | None = "main",
         *,
         session_id: str | None = None,
+        profile_name: str = "Worker",
     ) -> dict[str, object]:
         return self.database.create_run(
             project_key="box-project",
-            profile_name="Worker",
+            profile_name=profile_name,
             work_item_id=self.work_item["id"],
             requested_by=self.user["id"],
             source_revision=revision,
             krab_session_id=session_id,
         )
+
+    def quota_coordinator(
+        self, suffix: str = ""
+    ) -> tuple[RunCoordinator, dict[str, object], str]:
+        profile_name = "Quota Worker" + suffix
+        self.database.create_agent_profile(
+            name=profile_name,
+            spec=AgentProfileSpec.create(
+                image="agent:local",
+                command=["agent"],
+                workspace_mode=WorkspaceMode.COPY_ON_WRITE,
+                network_mode=NetworkMode.NONE,
+                worker_storage={"max_bytes": 16 * 1024 * 1024, "max_inodes": 128},
+            ),
+            krab_identity_id=self.identity["id"],
+            created_by=self.user["id"],
+        )
+        pool = self.database.create_worker_storage_pool(
+            "local-tmpfs" + suffix.lower(),
+            backend="docker_tmpfs_v1",
+            capacity_bytes=32 * 1024 * 1024,
+            capacity_inodes=256,
+            created_by=self.user["id"],
+        )
+        coordinator = RunCoordinator(
+            self.database,
+            self.executor,
+            self.workspaces,
+            self.gateways,
+            self.results,
+            worker_storage_lifecycle=WorkerStorageLifecycle(
+                self.database,
+                pool_name=pool["name"],
+            ),
+            orchestrator_id="orchestrator-storage-test",
+            heartbeat_interval=30,
+        )
+        return coordinator, pool, profile_name
 
     def test_success_runs_pinned_inputs_and_records_structured_events(self) -> None:
         run = self.create_run(session_id="ses_" + "4" * 32)
@@ -453,6 +546,154 @@ class RunCoordinatorTests(unittest.TestCase):
             [(attempt["id"], self.workspaces.root / run["id"])],
         )
         self.assertEqual(self.results.discard_calls, [attempt["id"]])
+
+    def test_quota_storage_reserves_activates_and_releases_exact_measurement(
+        self,
+    ) -> None:
+        coordinator, _pool, profile_name = self.quota_coordinator()
+        run = self.create_run(profile_name=profile_name)
+        observed_states: list[str] = []
+
+        def observe_active(_request: SandboxRequest) -> None:
+            attempt = self.database.get_run(run["id"])["attempts"][0]
+            reservation = self.database.find_worker_storage_reservation(attempt["id"])
+            assert reservation is not None
+            observed_states.append(reservation["state"])
+
+        self.executor.during_execute = observe_active
+        finished = coordinator.execute(run["id"])
+
+        self.assertEqual(finished["state"], "succeeded")
+        attempt = finished["attempts"][0]
+        reservation = self.database.find_worker_storage_reservation(attempt["id"])
+        assert reservation is not None
+        self.assertEqual(observed_states, ["active"])
+        self.assertEqual(reservation["state"], "released")
+        self.assertEqual(reservation["release_reason"], "completed")
+        self.assertEqual(reservation["measured_bytes"], 7)
+        self.assertEqual(reservation["measured_inodes"], 2)
+        self.assertEqual(
+            self.database.list_worker_storage_events(reservation["id"])[-1]["metadata"],
+            {"measured_bytes": 7, "measured_inodes": 2, "reason": "completed"},
+        )
+        self.assertEqual(len(self.executor.worker_storage_authorities), 1)
+        authority = self.executor.worker_storage_authorities[0]
+        assert authority is not None
+        self.assertEqual(authority.reservation_id, reservation["id"])
+        self.assertEqual(reservation["enforcement"]["container_id"], CONTAINER_ID)
+        self.assertEqual(reservation["enforcement"]["image_id"], IMAGE_ID)
+
+    def test_quota_storage_failure_releases_reserved_or_active_capacity_honestly(
+        self,
+    ) -> None:
+        for suffix, after_callback, expected_measurement, measurement_kind in (
+            ("-before", False, (0, 0), None),
+            ("-after", True, (16 * 1024 * 1024, 128), "upper_bound"),
+        ):
+            with self.subTest(after_callback=after_callback):
+                coordinator, _pool, profile_name = self.quota_coordinator(suffix)
+                run = self.create_run(
+                    profile_name=profile_name,
+                    revision="main" if not after_callback else COMMIT,
+                )
+                self.executor.execute_error = RuntimeError("worker failed")
+                self.executor.error_after_callback = after_callback
+
+                with self.assertRaisesRegex(RunOrchestrationError, "execution failed"):
+                    coordinator.execute(run["id"])
+
+                attempt = self.database.get_run(run["id"])["attempts"][0]
+                reservation = self.database.find_worker_storage_reservation(
+                    attempt["id"]
+                )
+                assert reservation is not None
+                self.assertEqual(reservation["state"], "released")
+                self.assertEqual(reservation["release_reason"], "failed")
+                self.assertEqual(
+                    (reservation["measured_bytes"], reservation["measured_inodes"]),
+                    expected_measurement,
+                )
+                metadata = self.database.list_worker_storage_events(reservation["id"])[
+                    -1
+                ]["metadata"]
+                if measurement_kind is None:
+                    self.assertNotIn("measurement_kind", metadata)
+                else:
+                    self.assertEqual(metadata["measurement_kind"], measurement_kind)
+
+                self.executor.execute_error = None
+                self.executor.error_after_callback = False
+
+    def test_quota_storage_reconciliation_waits_for_lease_and_container_cleanup(
+        self,
+    ) -> None:
+        coordinator, _pool, profile_name = self.quota_coordinator("-reconcile")
+        run = self.create_run(profile_name=profile_name)
+        self.executor.cleanup_error = RuntimeError("daemon unavailable")
+
+        with self.assertRaisesRegex(RunOrchestrationError, "cleanup incomplete"):
+            coordinator.execute(run["id"])
+
+        attempt = self.database.get_run(run["id"])["attempts"][0]
+        reservation = self.database.find_worker_storage_reservation(attempt["id"])
+        assert reservation is not None
+        self.assertEqual(attempt["state"], "running")
+        self.assertEqual(reservation["state"], "active")
+        self.assertEqual(coordinator.reconcile(), [])
+        self.assertEqual(
+            self.database.find_worker_storage_reservation(attempt["id"])["state"],
+            "active",
+        )
+
+        connection = self.database.connect()
+        connection.execute(
+            "UPDATE run_attempts SET lease_expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00.000000+00:00", attempt["id"]),
+        )
+        connection.commit()
+        connection.close()
+        self.executor.cleanup_error = None
+
+        reconciled = coordinator.reconcile()
+
+        self.assertEqual([item["id"] for item in reconciled], [run["id"]])
+        released = self.database.find_worker_storage_reservation(attempt["id"])
+        assert released is not None
+        self.assertEqual(released["state"], "released")
+        self.assertEqual(released["release_reason"], "reconciled")
+        self.assertEqual(released["measured_bytes"], 16 * 1024 * 1024)
+        self.assertEqual(released["measured_inodes"], 128)
+        self.assertEqual(
+            self.database.list_worker_storage_events(released["id"])[-1]["metadata"][
+                "measurement_kind"
+            ],
+            "upper_bound",
+        )
+
+    def test_quota_storage_demand_without_a_pool_fails_closed(self) -> None:
+        _coordinator, _pool, profile_name = self.quota_coordinator("-missing")
+        coordinator = RunCoordinator(
+            self.database,
+            self.executor,
+            self.workspaces,
+            self.gateways,
+            self.results,
+            worker_storage_lifecycle=WorkerStorageLifecycle(
+                self.database,
+                pool_name=None,
+            ),
+            orchestrator_id="orchestrator-storage-missing",
+            heartbeat_interval=30,
+        )
+        run = self.create_run(profile_name=profile_name)
+
+        with self.assertRaisesRegex(RunOrchestrationError, "execution failed"):
+            coordinator.execute(run["id"])
+
+        attempt = self.database.get_run(run["id"])["attempts"][0]
+        self.assertEqual(attempt["state"], "failed")
+        self.assertIsNone(self.database.find_worker_storage_reservation(attempt["id"]))
+        self.assertEqual(self.executor.requests, [])
 
     def test_advisory_run_materializes_its_candidate_without_gate_policy(self) -> None:
         run = self.create_run(COMMIT)
