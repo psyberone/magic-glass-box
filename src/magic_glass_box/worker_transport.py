@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -21,12 +22,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
 from .domain import canonical_json
 from .gateway import (
     CONTAINER_GATEWAY_RESPONSE_ROOT,
+    CONTAINER_GATEWAY_ROOT,
     GATEWAY_FILE_NAMES,
     GATEWAY_PROTOCOL_VERSION,
     GATEWAY_REQUEST_NAME,
@@ -40,8 +42,14 @@ from .gateway import (
     MAX_GATEWAY_SEQUENCE,
     GatewayError,
     decode_gateway_delivery,
+    encode_gateway_request_delivery,
 )
 from .inference import MAX_PROVIDER_RETRY_AFTER_SECONDS
+from .worker_storage_transport import (
+    WorkerStorageTransportError,
+    extract_workspace_archive,
+    write_workspace_archive,
+)
 
 TRANSPORT_HOST = "127.0.0.1"
 TRANSPORT_PORT = 8766
@@ -51,6 +59,15 @@ MAX_PROVIDER_TRANSPORT_CONCURRENCY = 16
 PROVIDER_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 OPERATION_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _DEFAULT_GATEWAY_TIMEOUT = object()
+WORKER_STORAGE_CONTROL_ROOT = Path("/run/magic-glass-box-storage")
+WORKER_STORAGE_WORKSPACE = Path("/workspace")
+WORKER_STORAGE_SEED_NAME = "seed.json"
+WORKER_STORAGE_STATUS_NAME = "status.json"
+WORKER_STORAGE_FINISH_NAME = "finish"
+WORKER_STORAGE_POLL_SECONDS = 0.025
+MAX_WORKER_STORAGE_MOUNTINFO_BYTES = 1024 * 1024
+MAX_WORKER_PROCESS_STATUS_BYTES = 64 * 1024
+WORKER_PROCESS_CLEANUP_ROUNDS = 40
 
 
 class WorkerTransportError(RuntimeError):
@@ -76,6 +93,463 @@ class ProviderRetryableTransportError(WorkerTransportError):
 
 class ProviderBudgetTransportError(WorkerTransportError):
     """The run's durable provider budget cannot fund this invocation."""
+
+
+def _storage_directory(path: Path, *, label: str) -> Path:
+    directory = Path(path)
+    try:
+        info = directory.lstat()
+    except OSError as exc:
+        raise WorkerTransportError(f"{label} is unavailable") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise WorkerTransportError(f"{label} is unsafe")
+    return directory
+
+
+def _storage_marker(path: Path, value: bytes) -> None:
+    lock_path = path.parent / ".control.lock"
+    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = -1
+    lock_descriptor = -1
+    try:
+        lock_descriptor = os.open(lock_path, lock_flags, 0o600)
+        lock_info = os.fstat(lock_descriptor)
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_nlink != 1:
+            raise WorkerTransportError("worker storage control lock is unsafe")
+        fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise WorkerTransportError(
+                f"worker storage {path.name.removesuffix('.json')} already exists"
+            )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temporary, flags, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            descriptor = -1
+            output.write(value)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    except WorkerTransportError:
+        raise
+    except OSError as exc:
+        raise WorkerTransportError(
+            "worker storage control marker is unavailable"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        if lock_descriptor >= 0:
+            fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+            os.close(lock_descriptor)
+
+
+def _seed_worker_storage(
+    source: BinaryIO,
+    *,
+    workspace: Path = WORKER_STORAGE_WORKSPACE,
+    control_root: Path = WORKER_STORAGE_CONTROL_ROOT,
+    gateway_root: Path | None = Path(CONTAINER_GATEWAY_ROOT),
+    max_bytes: int,
+    max_inodes: int,
+    uid: int,
+    gid: int,
+    workspace_writable: bool,
+) -> dict[str, int | str]:
+    control = _storage_directory(control_root, label="worker storage control root")
+    gateway = (
+        None
+        if gateway_root is None
+        else _storage_directory(gateway_root, label="worker gateway mailbox")
+    )
+    if (control / WORKER_STORAGE_SEED_NAME).exists():
+        raise WorkerTransportError("worker storage is already seeded")
+    try:
+        measurement = extract_workspace_archive(
+            source,
+            workspace,
+            max_bytes=max_bytes,
+            max_inodes=max_inodes,
+        )
+        if gateway is not None:
+            if next(gateway.iterdir(), None) is not None:
+                raise WorkerTransportError("worker gateway mailbox is not empty")
+            for name in sorted(GATEWAY_FILE_NAMES):
+                descriptor = os.open(
+                    gateway / name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.fchmod(descriptor, 0o600)
+                    os.fchown(descriptor, uid, gid)
+                finally:
+                    os.close(descriptor)
+        workspace_root = Path(workspace)
+        paths = [workspace_root, *workspace_root.rglob("*")]
+        for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                os.chown(
+                    path,
+                    uid if workspace_writable else 0,
+                    gid if workspace_writable else 0,
+                    follow_symlinks=False,
+                )
+                continue
+            os.chown(
+                path,
+                uid if workspace_writable else 0,
+                gid if workspace_writable else 0,
+            )
+            if workspace_writable:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                path.chmod(0o555)
+            elif stat.S_ISREG(info.st_mode):
+                path.chmod(0o555 if info.st_mode & 0o111 else 0o444)
+    except WorkerStorageTransportError:
+        raise
+    except (OSError, TypeError) as exc:
+        raise WorkerTransportError("worker storage seed failed") from exc
+    _storage_marker(
+        control / WORKER_STORAGE_SEED_NAME,
+        (canonical_json(measurement) + "\n").encode("ascii"),
+    )
+    return measurement
+
+
+def _read_storage_status(control_root: Path) -> int:
+    control = _storage_directory(control_root, label="worker storage control root")
+    path = control / WORKER_STORAGE_STATUS_NAME
+    try:
+        raw = _read_file(path, 1024)
+    except FileNotFoundError:
+        raise
+    value = _strict_json(raw, subject="worker storage status", limit=1024)
+    if not isinstance(value, dict) or set(value) != {"exit_code"}:
+        raise WorkerTransportError("worker storage status is invalid")
+    exit_code = value["exit_code"]
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        raise WorkerTransportError("worker storage status is invalid")
+    if not 0 <= exit_code <= 255:
+        raise WorkerTransportError("worker storage status is invalid")
+    return exit_code
+
+
+def _await_worker_storage(*, control_root: Path = WORKER_STORAGE_CONTROL_ROOT) -> int:
+    while True:
+        try:
+            return _read_storage_status(control_root)
+        except FileNotFoundError:
+            time.sleep(WORKER_STORAGE_POLL_SECONDS)
+
+
+def _export_worker_storage(
+    output: BinaryIO,
+    *,
+    workspace: Path = WORKER_STORAGE_WORKSPACE,
+    control_root: Path = WORKER_STORAGE_CONTROL_ROOT,
+    max_bytes: int,
+    max_inodes: int,
+) -> dict[str, int | str]:
+    _read_storage_status(control_root)
+    if (Path(control_root) / WORKER_STORAGE_FINISH_NAME).exists():
+        raise WorkerTransportError("worker storage is already finished")
+    try:
+        return write_workspace_archive(
+            workspace,
+            output,
+            max_bytes=max_bytes,
+            max_inodes=max_inodes,
+        )
+    except WorkerStorageTransportError as exc:
+        raise WorkerTransportError("worker storage export failed") from exc
+
+
+def _finish_worker_storage(*, control_root: Path = WORKER_STORAGE_CONTROL_ROOT) -> None:
+    control = _storage_directory(control_root, label="worker storage control root")
+    _read_storage_status(control)
+    if (control / WORKER_STORAGE_FINISH_NAME).exists():
+        raise WorkerTransportError("worker storage is already finished")
+    _storage_marker(control / WORKER_STORAGE_FINISH_NAME, b"finished\n")
+
+
+def _drop_worker_identity(uid: int, gid: int) -> None:
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def _bounded_binary_read(path: Path, limit: int, *, label: str) -> bytes:
+    try:
+        with Path(path).open("rb") as source:
+            value = source.read(limit + 1)
+    except OSError as exc:
+        raise WorkerTransportError(f"{label} is unavailable") from exc
+    if len(value) > limit:
+        raise WorkerTransportError(f"{label} exceeds its size limit")
+    return value
+
+
+def _mountinfo_path(value: str) -> str:
+    return (
+        value.replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", "\\")
+    )
+
+
+def _storage_mount_evidence(
+    path: Path,
+    *,
+    max_bytes: int,
+    max_inodes: int,
+    mountinfo: bytes,
+) -> dict[str, int | str]:
+    filesystem: str | None = None
+    mounted_path = str(Path(path))
+    try:
+        text = mountinfo.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise WorkerTransportError("worker storage mount evidence is invalid") from exc
+    for line in text.splitlines():
+        before, separator, after = line.partition(" - ")
+        fields = before.split()
+        details = after.split()
+        if (
+            separator
+            and len(fields) >= 5
+            and details
+            and _mountinfo_path(fields[4]) == mounted_path
+        ):
+            filesystem = details[0]
+            break
+    if filesystem != "tmpfs":
+        raise WorkerTransportError("worker storage is not backed by an exact tmpfs")
+    try:
+        info = os.statvfs(path)
+    except OSError as exc:
+        raise WorkerTransportError(
+            "worker storage kernel limits are unavailable"
+        ) from exc
+    mounted_bytes = info.f_frsize * info.f_blocks
+    if mounted_bytes != max_bytes:
+        raise WorkerTransportError("worker storage tmpfs byte limit does not match")
+    if info.f_files != max_inodes:
+        raise WorkerTransportError("worker storage tmpfs inode limit does not match")
+    return {
+        "filesystem": filesystem,
+        "max_bytes": mounted_bytes,
+        "max_inodes": info.f_files,
+    }
+
+
+def _worker_storage_enforcement_evidence(
+    *,
+    workspace: Path = WORKER_STORAGE_WORKSPACE,
+    gateway_root: Path | None = None,
+    workspace_bytes: int,
+    workspace_inodes: int,
+    gateway_bytes: int,
+    gateway_inodes: int,
+    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+) -> dict[str, object]:
+    for value, label in (
+        (workspace_bytes, "workspace byte"),
+        (workspace_inodes, "workspace inode"),
+        (gateway_bytes, "gateway byte"),
+        (gateway_inodes, "gateway inode"),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise WorkerTransportError(f"worker storage {label} limit is invalid")
+    if workspace_bytes == 0 or workspace_inodes == 0:
+        raise WorkerTransportError("worker storage workspace limit is unavailable")
+    if (gateway_root is None) != (gateway_bytes == 0 and gateway_inodes == 0):
+        raise WorkerTransportError("worker storage gateway limits are inconsistent")
+    if gateway_root is not None and (gateway_bytes == 0 or gateway_inodes == 0):
+        raise WorkerTransportError("worker storage gateway limit is unavailable")
+    mountinfo = _bounded_binary_read(
+        mountinfo_path,
+        MAX_WORKER_STORAGE_MOUNTINFO_BYTES,
+        label="worker storage mount evidence",
+    )
+    workspace_evidence = _storage_mount_evidence(
+        workspace,
+        max_bytes=workspace_bytes,
+        max_inodes=workspace_inodes,
+        mountinfo=mountinfo,
+    )
+    gateway_evidence = (
+        None
+        if gateway_root is None
+        else _storage_mount_evidence(
+            gateway_root,
+            max_bytes=gateway_bytes,
+            max_inodes=gateway_inodes,
+            mountinfo=mountinfo,
+        )
+    )
+    return {
+        "workspace": workspace_evidence,
+        "gateway_request": gateway_evidence,
+    }
+
+
+def _worker_process_ids(
+    uid: int, *, proc_root: Path = Path("/proc")
+) -> tuple[int, ...]:
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+        raise WorkerTransportError("worker storage identity is invalid")
+    try:
+        entries = tuple(Path(proc_root).iterdir())
+    except OSError as exc:
+        raise WorkerTransportError("worker process inventory is unavailable") from exc
+    processes: list[int] = []
+    for entry in entries:
+        if not entry.name.isascii() or not entry.name.isdecimal():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            raw = _bounded_binary_read(
+                entry / "status",
+                MAX_WORKER_PROCESS_STATUS_BYTES,
+                label="worker process status",
+            )
+        except WorkerTransportError as exc:
+            if not entry.exists():
+                continue
+            raise exc
+        try:
+            lines = raw.decode("utf-8").splitlines()
+            state = next(line for line in lines if line.startswith("State:"))
+            uid_line = next(line for line in lines if line.startswith("Uid:"))
+            process_uids = tuple(int(value) for value in uid_line.split()[1:])
+        except (StopIteration, UnicodeDecodeError, ValueError) as exc:
+            raise WorkerTransportError("worker process status is invalid") from exc
+        if len(process_uids) != 4:
+            raise WorkerTransportError("worker process status is invalid")
+        if "Z" not in state.split()[1:2] and uid in process_uids:
+            processes.append(pid)
+    return tuple(sorted(processes))
+
+
+def _stop_worker_processes(uid: int) -> None:
+    for round_number in range(WORKER_PROCESS_CLEANUP_ROUNDS):
+        processes = _worker_process_ids(uid)
+        if not processes:
+            return
+        for pid in processes:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                raise WorkerTransportError(
+                    "worker descendant could not be stopped"
+                ) from exc
+        if round_number + 1 < WORKER_PROCESS_CLEANUP_ROUNDS:
+            time.sleep(WORKER_STORAGE_POLL_SECONDS)
+    raise WorkerTransportError("worker descendants did not stop")
+
+
+def _supervise_worker_storage(
+    command: list[str],
+    *,
+    uid: int,
+    gid: int,
+    control_root: Path = WORKER_STORAGE_CONTROL_ROOT,
+    workspace: Path = WORKER_STORAGE_WORKSPACE,
+) -> int:
+    if not command:
+        raise WorkerTransportError("worker storage command is missing")
+    if (
+        isinstance(uid, bool)
+        or not isinstance(uid, int)
+        or uid <= 0
+        or isinstance(gid, bool)
+        or not isinstance(gid, int)
+        or gid <= 0
+    ):
+        raise WorkerTransportError("worker storage identity is invalid")
+    control = _storage_directory(control_root, label="worker storage control root")
+    while not (control / WORKER_STORAGE_SEED_NAME).exists():
+        time.sleep(WORKER_STORAGE_POLL_SECONDS)
+    try:
+        completed = subprocess.run(  # noqa: S603 - operator-pinned runtime command
+            command,
+            cwd=workspace,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            start_new_session=True,
+            preexec_fn=lambda: _drop_worker_identity(uid, gid),
+        )
+    except OSError as exc:
+        raise WorkerTransportError("worker storage command could not start") from exc
+    _stop_worker_processes(uid)
+    exit_code = completed.returncode
+    if exit_code < 0:
+        exit_code = min(255, 128 + abs(exit_code))
+    if not 0 <= exit_code <= 255:
+        raise WorkerTransportError("worker storage command exit code is invalid")
+    status = {"exit_code": exit_code}
+    _storage_marker(
+        control / WORKER_STORAGE_STATUS_NAME,
+        (canonical_json(status) + "\n").encode("ascii"),
+    )
+    while not (control / WORKER_STORAGE_FINISH_NAME).exists():
+        time.sleep(WORKER_STORAGE_POLL_SECONDS)
+    return exit_code
+
+
+def _read_worker_gateway_commit(
+    *, gateway_root: Path = Path(CONTAINER_GATEWAY_ROOT)
+) -> bytes | None:
+    gateway = _storage_directory(gateway_root, label="worker gateway mailbox")
+    marker = _read_file(gateway / GATEWAY_REQUEST_READY_NAME, MAX_GATEWAY_MARKER_BYTES)
+    if not marker:
+        return None
+    request = _read_file(gateway / GATEWAY_REQUEST_NAME, MAX_GATEWAY_REQUEST_BYTES)
+    try:
+        return encode_gateway_request_delivery(request, marker)
+    except GatewayError as exc:
+        raise WorkerTransportError("worker gateway request frame is invalid") from exc
+
+
+def _relay_worker_gateway_requests(
+    output: BinaryIO,
+    *,
+    gateway_root: Path = Path(CONTAINER_GATEWAY_ROOT),
+    control_root: Path = WORKER_STORAGE_CONTROL_ROOT,
+) -> None:
+    control = _storage_directory(control_root, label="worker storage control root")
+    last_frame: bytes | None = None
+    while not (control / WORKER_STORAGE_STATUS_NAME).exists():
+        frame = _read_worker_gateway_commit(gateway_root=gateway_root)
+        if frame is not None and frame != last_frame:
+            try:
+                output.write(base64.b64encode(frame) + b"\n")
+                output.flush()
+            except (AttributeError, OSError) as exc:
+                raise WorkerTransportError(
+                    "worker gateway request relay is unavailable"
+                ) from exc
+            last_frame = frame
+        time.sleep(WORKER_STORAGE_POLL_SECONDS)
 
 
 class GatewayClient(Protocol):
@@ -151,6 +625,8 @@ def _strict_json(raw: bytes, *, subject: str, limit: int) -> Any:
 def _safe_file(path: Path, flags: int) -> int:
     try:
         descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise WorkerTransportError("gateway mailbox is unavailable or unsafe") from exc
     try:
@@ -1009,6 +1485,25 @@ def _parser() -> argparse.ArgumentParser:
     call.add_argument("operation")
     call.add_argument("payload", nargs="?", default="{}")
     commands.add_parser("mailbox-deliver", help=argparse.SUPPRESS)
+    commands.add_parser("mailbox-request-relay", help=argparse.SUPPRESS)
+    seed = commands.add_parser("storage-seed", help=argparse.SUPPRESS)
+    seed.add_argument("--max-bytes", type=int, required=True)
+    seed.add_argument("--max-inodes", type=int, required=True)
+    seed.add_argument("--uid", type=int, required=True)
+    seed.add_argument("--gid", type=int, required=True)
+    seed.add_argument("--writable-workspace", action="store_true")
+    seed.add_argument("--gateway-mailbox", action="store_true")
+    seed.add_argument("--gateway-max-bytes", type=int, default=0)
+    seed.add_argument("--gateway-max-inodes", type=int, default=0)
+    export = commands.add_parser("storage-export", help=argparse.SUPPRESS)
+    export.add_argument("--max-bytes", type=int, required=True)
+    export.add_argument("--max-inodes", type=int, required=True)
+    commands.add_parser("storage-await", help=argparse.SUPPRESS)
+    commands.add_parser("storage-finish", help=argparse.SUPPRESS)
+    supervise = commands.add_parser("storage-supervise", help=argparse.SUPPRESS)
+    supervise.add_argument("--uid", type=int, required=True)
+    supervise.add_argument("--gid", type=int, required=True)
+    supervise.add_argument("worker_command", nargs=argparse.REMAINDER)
     return parser
 
 
@@ -1022,8 +1517,65 @@ def main(argv: list[str] | None = None) -> int:
             return _serve(args.dialect, args.grant, command)
         if args.command == "mailbox-deliver":
             return _mailbox_deliver()
+        if args.command == "mailbox-request-relay":
+            _relay_worker_gateway_requests(sys.stdout.buffer)
+            return 0
+        if args.command == "storage-seed":
+            gateway_root = (
+                Path(CONTAINER_GATEWAY_ROOT) if args.gateway_mailbox else None
+            )
+            measurement = _seed_worker_storage(
+                sys.stdin.buffer,
+                max_bytes=args.max_bytes,
+                max_inodes=args.max_inodes,
+                uid=args.uid,
+                gid=args.gid,
+                workspace_writable=args.writable_workspace,
+                gateway_root=gateway_root,
+            )
+            enforcement = _worker_storage_enforcement_evidence(
+                gateway_root=gateway_root,
+                workspace_bytes=args.max_bytes,
+                workspace_inodes=args.max_inodes,
+                gateway_bytes=args.gateway_max_bytes,
+                gateway_inodes=args.gateway_max_inodes,
+            )
+            sys.stdout.write(
+                canonical_json(
+                    {
+                        "measurement": measurement,
+                        "enforcement": enforcement,
+                    }
+                )
+                + "\n"
+            )
+            return 0
+        if args.command == "storage-export":
+            _export_worker_storage(
+                sys.stdout.buffer,
+                max_bytes=args.max_bytes,
+                max_inodes=args.max_inodes,
+            )
+            return 0
+        if args.command == "storage-await":
+            sys.stdout.write(
+                canonical_json({"exit_code": _await_worker_storage()}) + "\n"
+            )
+            return 0
+        if args.command == "storage-finish":
+            _finish_worker_storage()
+            return 0
+        if args.command == "storage-supervise":
+            command = list(args.worker_command)
+            if command[:1] == ["--"]:
+                command.pop(0)
+            return _supervise_worker_storage(
+                command,
+                uid=args.uid,
+                gid=args.gid,
+            )
         return _call(args.operation, args.payload)
-    except WorkerTransportError as exc:
+    except (WorkerStorageTransportError, WorkerTransportError) as exc:
         print(f"magic-glass-box-worker: {exc}", file=sys.stderr)
         return 2
 

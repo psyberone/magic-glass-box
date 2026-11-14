@@ -31,19 +31,24 @@ from magic_glass_box.domain import (
 from magic_glass_box.gateway import (
     GATEWAY_CATALOG_OPERATION,
     GATEWAY_CATALOG_VERSION,
+    GATEWAY_DELIVERY_HEADER_BYTES,
     GATEWAY_REQUEST_NAME,
     GATEWAY_REQUEST_READY_NAME,
     GATEWAY_RESPONSE_NAME,
     GATEWAY_RESPONSE_READY_NAME,
+    MAX_GATEWAY_MARKER_BYTES,
     MAX_GATEWAY_REQUEST_BYTES,
+    MAX_GATEWAY_REQUEST_DELIVERY_BYTES,
     MAX_GATEWAY_RESPONSE_BYTES,
     FileGatewayManager,
     GatewayError,
     RunGateway,
     _write_all,
     decode_gateway_delivery,
+    decode_gateway_request_delivery,
     default_gateway_root,
     encode_gateway_delivery,
+    encode_gateway_request_delivery,
 )
 from magic_glass_box.krab import KrabError
 from magic_glass_box.provider import (
@@ -1784,6 +1789,84 @@ class FileGatewayManagerTests(unittest.TestCase):
             self.manager.attach_delivery(RUN_ID, lambda _response, _marker: None)
         with self.assertRaisesRegex(GatewayError, "not active"):
             self.manager.attach_delivery(OTHER_RUN_ID, lambda _response, _marker: None)
+
+    def test_request_delivery_frame_has_exact_independent_size_bounds(self) -> None:
+        request_body = b'{"operation":"run.describe"}\n'
+        marker = b"committed\n"
+        frame = encode_gateway_request_delivery(request_body, marker)
+        self.assertEqual(
+            decode_gateway_request_delivery(frame),
+            (request_body, marker),
+        )
+        self.assertEqual(
+            decode_gateway_request_delivery(
+                encode_gateway_request_delivery(b"", marker)
+            ),
+            (b"", marker),
+        )
+        for boundary_request, boundary_marker in (
+            (b"x" * MAX_GATEWAY_REQUEST_BYTES, b"m"),
+            (b"", b"m" * MAX_GATEWAY_MARKER_BYTES),
+            (
+                b"x" * MAX_GATEWAY_REQUEST_BYTES,
+                b"m" * MAX_GATEWAY_MARKER_BYTES,
+            ),
+        ):
+            with self.subTest(
+                request_length=len(boundary_request),
+                marker_length=len(boundary_marker),
+            ):
+                boundary_frame = encode_gateway_request_delivery(
+                    boundary_request,
+                    boundary_marker,
+                )
+                self.assertEqual(
+                    decode_gateway_request_delivery(boundary_frame),
+                    (boundary_request, boundary_marker),
+                )
+                self.assertLessEqual(
+                    len(boundary_frame),
+                    MAX_GATEWAY_REQUEST_DELIVERY_BYTES,
+                )
+
+        invalid_inputs = (
+            ("not-bytes", marker),
+            (b"x" * (MAX_GATEWAY_REQUEST_BYTES + 1), marker),
+            (request_body, b""),
+            (request_body, b"x" * (MAX_GATEWAY_MARKER_BYTES + 1)),
+        )
+        for request_value, marker_value in invalid_inputs:
+            with (
+                self.subTest(
+                    request_type=type(request_value).__name__,
+                    marker_length=len(marker_value),
+                ),
+                self.assertRaisesRegex(GatewayError, "size bounds"),
+            ):
+                encode_gateway_request_delivery(  # type: ignore[arg-type]
+                    request_value,
+                    marker_value,
+                )
+
+        malformed_frames = (
+            b"",
+            b"x" * (MAX_GATEWAY_REQUEST_DELIVERY_BYTES + 1),
+            (MAX_GATEWAY_REQUEST_BYTES + 1).to_bytes(
+                GATEWAY_DELIVERY_HEADER_BYTES, "big"
+            )
+            + b"marker",
+            (1).to_bytes(GATEWAY_DELIVERY_HEADER_BYTES, "big") + b"x",
+            (0).to_bytes(GATEWAY_DELIVERY_HEADER_BYTES, "big")
+            + b"x" * (MAX_GATEWAY_MARKER_BYTES + 1),
+        )
+        for malformed in malformed_frames:
+            with (
+                self.subTest(size=len(malformed)),
+                self.assertRaisesRegex(GatewayError, "frame"),
+            ):
+                decode_gateway_request_delivery(malformed)
+        with self.assertRaisesRegex(GatewayError, "frame"):
+            decode_gateway_request_delivery("not-bytes")  # type: ignore[arg-type]
 
     def test_oversized_response_delivery_preserves_correlated_failure(self) -> None:
         endpoint = self.manager.open(

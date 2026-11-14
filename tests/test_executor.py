@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +17,7 @@ from magic_glass_box.domain import (
     AgentProfileSpec,
     GatewayCapability,
     NetworkMode,
+    WorkerStorageSpec,
     WorkspaceMode,
 )
 from magic_glass_box.executor import (
@@ -26,17 +29,24 @@ from magic_glass_box.executor import (
     SandboxPlan,
     SandboxRequest,
     SandboxResult,
+    WorkerStorageAuthority,
+    WorkerStoragePlan,
     build_sandbox_plan,
 )
 from magic_glass_box.gateway import (
     CONTAINER_GATEWAY_RESPONSE_ROOT,
+    CONTAINER_GATEWAY_ROOT,
+    GATEWAY_FILE_NAMES,
     GATEWAY_REQUEST_NAME,
     GATEWAY_REQUEST_READY_NAME,
     GATEWAY_RESPONSE_NAME,
     GATEWAY_RESPONSE_READY_NAME,
+    MAX_GATEWAY_MARKER_BYTES,
+    MAX_GATEWAY_REQUEST_BYTES,
     decode_gateway_delivery,
 )
 from magic_glass_box.runtime import RuntimeLaunch
+from magic_glass_box.worker_storage_transport import write_workspace_archive
 
 RUN_ID = "run_" + "1" * 32
 IMAGE_ID = "sha256:" + "a" * 64
@@ -65,6 +75,7 @@ class SandboxPlanTests(unittest.TestCase):
         gateway_capabilities: tuple[GatewayCapability, ...] = (),
         gateway_directory: Path | None = None,
         validation_tmpfs: bool = False,
+        worker_storage: WorkerStorageSpec | None = None,
     ) -> SandboxRequest:
         profile = AgentProfileSpec.create(
             image="agent:local",
@@ -73,6 +84,9 @@ class SandboxPlanTests(unittest.TestCase):
             network_mode=network_mode,
             credential_names=credential_names,
             gateway_capabilities=gateway_capabilities,
+            worker_storage=(
+                None if worker_storage is None else worker_storage.to_dict()
+            ),
         )
         return SandboxRequest(
             run_id=RUN_ID,
@@ -201,6 +215,180 @@ class SandboxPlanTests(unittest.TestCase):
         self.assertNotIn(
             "KRAB_TOKEN_FILE=/run/secrets/magic-glass-box/krab", plan.create_args
         )
+
+    def test_enforced_workspace_and_gateway_share_one_exact_storage_authority(
+        self,
+    ) -> None:
+        storage = WorkerStorageSpec(max_bytes=64 * 1024 * 1024, max_inodes=4096)
+        request = self.request(
+            workspace_mode=WorkspaceMode.COPY_ON_WRITE,
+            network_mode=NetworkMode.GATEWAY_ONLY,
+            gateway_capabilities=(GatewayCapability.RUN_DESCRIBE,),
+            gateway_directory=self.private_gateway_directory(),
+            worker_storage=storage,
+        )
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "2" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=storage.max_bytes,
+            max_inodes=storage.max_inodes,
+        )
+
+        plan = build_sandbox_plan(
+            request,
+            DockerImage(IMAGE_ID, ()),
+            uid=os.getuid(),
+            gid=os.getgid(),
+            worker_storage=authority,
+        )
+
+        joined = "\n".join(plan.create_args)
+        self.assertNotIn(str(self.workspace.resolve()), joined)
+        self.assertNotIn(str(request.gateway_directory.resolve()), joined)
+        self.assertEqual(plan.worker_storage.authority, authority)
+        self.assertTrue(plan.worker_storage.workspace_writable)
+        self.assertEqual(
+            plan.worker_storage.workspace_bytes
+            + plan.worker_storage.gateway_request_bytes,
+            storage.max_bytes,
+        )
+        self.assertEqual(
+            plan.worker_storage.workspace_inodes
+            + plan.worker_storage.gateway_request_inodes,
+            storage.max_inodes,
+        )
+        tmpfs_values = [
+            plan.create_args[index + 1]
+            for index, value in enumerate(plan.create_args)
+            if value == "--tmpfs"
+        ]
+        self.assertIn(
+            (
+                "/workspace:rw,nosuid,nodev,size=62914560,nr_inodes=4088,"
+                f"mode=0700,uid={os.getuid()},gid={os.getgid()}"
+            ),
+            tmpfs_values,
+        )
+        self.assertIn(
+            (
+                f"{CONTAINER_GATEWAY_ROOT}:rw,nosuid,nodev,noexec,"
+                f"size=4194304,nr_inodes=8,mode=0700,uid={os.getuid()},"
+                f"gid={os.getgid()}"
+            ),
+            tmpfs_values,
+        )
+        self.assertIn(
+            "/run/magic-glass-box-storage:rw,nosuid,nodev,noexec,"
+            "size=1048576,nr_inodes=32,mode=0700,uid=0,gid=0",
+            tmpfs_values,
+        )
+        self.assertEqual(plan.create_args[plan.create_args.index("--user") + 1], "0:0")
+        self.assertIn("DAC_OVERRIDE", plan.create_args)
+        self.assertIn("CHOWN", plan.create_args)
+        self.assertIn("KILL", plan.create_args)
+        self.assertEqual(
+            plan.create_args[plan.create_args.index("--entrypoint") + 1],
+            "/usr/local/bin/magic-glass-box-worker",
+        )
+
+    def test_enforced_read_only_workspace_is_seeded_without_a_host_bind(self) -> None:
+        storage = WorkerStorageSpec(max_bytes=32 * 1024 * 1024, max_inodes=1024)
+        request = self.request(
+            workspace_mode=WorkspaceMode.READ_ONLY,
+            network_mode=NetworkMode.NONE,
+            worker_storage=storage,
+        )
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "3" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=storage.max_bytes,
+            max_inodes=storage.max_inodes,
+        )
+
+        plan = build_sandbox_plan(
+            request,
+            DockerImage(IMAGE_ID, ()),
+            uid=os.getuid(),
+            gid=os.getgid(),
+            worker_storage=authority,
+        )
+
+        self.assertFalse(plan.worker_storage.workspace_writable)
+        self.assertNotIn(str(self.workspace.resolve()), "\n".join(plan.create_args))
+        self.assertIn(
+            (
+                "/workspace:rw,nosuid,nodev,size=33554432,nr_inodes=1024,"
+                "mode=0555,uid=0,gid=0"
+            ),
+            plan.create_args,
+        )
+        self.assertEqual(
+            plan.create_args[-8:],
+            (
+                "storage-supervise",
+                "--uid",
+                str(os.getuid()),
+                "--gid",
+                str(os.getgid()),
+                "--",
+                "runtime-agent",
+                "--headless",
+            ),
+        )
+
+    def test_worker_storage_authority_must_exactly_match_profile_demand(self) -> None:
+        storage = WorkerStorageSpec(max_bytes=32 * 1024 * 1024, max_inodes=1024)
+        request = self.request(
+            workspace_mode=WorkspaceMode.COPY_ON_WRITE,
+            worker_storage=storage,
+        )
+        invalid_authorities = (
+            ({"reservation_id": "bad"}, "identifier"),
+            ({"backend": "acknowledged_only"}, "backend"),
+            ({"max_bytes": True}, "byte limit"),
+            ({"max_inodes": 127}, "inode limit"),
+        )
+        defaults: dict[str, object] = {
+            "reservation_id": "wsr_" + "4" * 32,
+            "backend": "docker_tmpfs_v1",
+            "max_bytes": storage.max_bytes,
+            "max_inodes": storage.max_inodes,
+        }
+        for changes, message in invalid_authorities:
+            values = defaults | changes
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(ExecutionError, message),
+            ):
+                WorkerStorageAuthority(**values)  # type: ignore[arg-type]
+
+        mismatched = WorkerStorageAuthority(
+            reservation_id="wsr_" + "4" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=storage.max_inodes,
+        )
+        with self.assertRaisesRegex(ExecutionError, "does not match"):
+            build_sandbox_plan(
+                request,
+                DockerImage(IMAGE_ID, ()),
+                uid=os.getuid(),
+                gid=os.getgid(),
+                worker_storage=mismatched,
+            )
+        with self.assertRaisesRegex(ExecutionError, "requires profile demand"):
+            build_sandbox_plan(
+                self.request(workspace_mode=WorkspaceMode.COPY_ON_WRITE),
+                DockerImage(IMAGE_ID, ()),
+                uid=os.getuid(),
+                gid=os.getgid(),
+                worker_storage=WorkerStorageAuthority(
+                    reservation_id="wsr_" + "4" * 32,
+                    backend="docker_tmpfs_v1",
+                    max_bytes=storage.max_bytes,
+                    max_inodes=storage.max_inodes,
+                ),
+            )
 
     def test_validation_plan_gets_only_a_bounded_executable_scratch_tmpfs(self) -> None:
         plan = build_sandbox_plan(
@@ -787,6 +975,57 @@ class FakeDockerEngine:
     ) -> None:
         self._call("publish", (container_id, response, marker))
 
+    def seed_worker_storage(
+        self, container_id: str, workspace: Path, plan: object
+    ) -> dict[str, object]:
+        self._call("storage_seed", (container_id, workspace, plan))
+        assert isinstance(plan, WorkerStoragePlan)
+        return {
+            "measurement": {
+                "bytes": 7,
+                "inodes": 2,
+                "sha256": "a" * 64,
+            },
+            "enforcement": {
+                "workspace": {
+                    "filesystem": "tmpfs",
+                    "max_bytes": plan.workspace_bytes,
+                    "max_inodes": plan.workspace_inodes,
+                },
+                "gateway_request": (
+                    None
+                    if plan.gateway_request_inodes == 0
+                    else {
+                        "filesystem": "tmpfs",
+                        "max_bytes": plan.gateway_request_bytes,
+                        "max_inodes": plan.gateway_request_inodes,
+                    }
+                ),
+            },
+        }
+
+    def wait_worker_storage(self, container_id: str) -> int:
+        self._call("storage_wait", container_id)
+        return self.exit_code
+
+    def export_worker_storage(
+        self, container_id: str, workspace: Path, plan: object
+    ) -> dict[str, object]:
+        self._call("storage_export", (container_id, workspace, plan))
+        return {"bytes": 11, "inodes": 3, "sha256": "b" * 64}
+
+    def finish_worker_storage(self, container_id: str) -> None:
+        self._call("storage_finish", container_id)
+
+    def relay_gateway_requests(
+        self,
+        container_id: str,
+        gateway_directory: Path,
+        stop_event: threading.Event,
+    ) -> None:
+        self._call("storage_relay", (container_id, gateway_directory))
+        stop_event.wait(1)
+
     def managed_containers(self, run_id: str) -> tuple[str, ...]:
         self._call("managed", run_id)
         return self.managed
@@ -846,11 +1085,13 @@ class DockerExecutorTests(unittest.TestCase):
         self.assertEqual(self.engine.calls, [("inspect", "agent:local")])
 
     def test_writable_host_storage_requires_explicit_admission(self) -> None:
+        storage = WorkerStorageSpec(max_bytes=64 * 1024 * 1024, max_inodes=4096)
         writable_profile = AgentProfileSpec.create(
             image="agent:local",
             command=["agent"],
             workspace_mode=WorkspaceMode.COPY_ON_WRITE,
             network_mode=NetworkMode.NONE,
+            worker_storage=storage.to_dict(),
         )
         writable = SandboxRequest(
             RUN_ID,
@@ -892,15 +1133,71 @@ class DockerExecutorTests(unittest.TestCase):
                 self.executor.execute(request)
         self.assertEqual(self.engine.calls, [])
 
-        admission = mock.Mock(return_value=True)
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "2" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=storage.max_bytes,
+            max_inodes=storage.max_inodes,
+        )
+        admission = mock.Mock(return_value=authority)
         admitted = DockerExecutor(
             self.engine,
             uid=os.getuid(),
             gid=os.getgid(),
             storage_admission=admission,
         )
-        admitted.execute(writable)
+        result = admitted.execute(writable)
         admission.assert_called_once_with(writable)
+        assert result.worker_storage_evidence is not None
+        admitted_plan = next(
+            value for operation, value in self.engine.calls if operation == "create"
+        )
+        assert isinstance(admitted_plan, SandboxPlan)
+        storage_plan = admitted_plan.worker_storage
+        assert storage_plan is not None
+        self.assertEqual(
+            result.worker_storage_evidence,
+            {
+                "backend": "docker_tmpfs_v1",
+                "reservation_id": authority.reservation_id,
+                "max_bytes": authority.max_bytes,
+                "max_inodes": authority.max_inodes,
+                "workspace_bytes": authority.max_bytes,
+                "workspace_inodes": authority.max_inodes,
+                "gateway_request_bytes": 0,
+                "gateway_request_inodes": 0,
+                "enforcement": {
+                    "workspace": {
+                        "filesystem": "tmpfs",
+                        "max_bytes": authority.max_bytes,
+                        "max_inodes": authority.max_inodes,
+                    },
+                    "gateway_request": None,
+                },
+                "seed": {"bytes": 7, "inodes": 2, "sha256": "a" * 64},
+                "measurement": {
+                    "bytes": 11,
+                    "inodes": 3,
+                    "sha256": "b" * 64,
+                },
+            },
+        )
+
+        self.assertEqual(
+            self.engine.calls[-10:],
+            [
+                ("inspect", "agent:local"),
+                ("create", admitted_plan),
+                ("start", CONTAINER_ID),
+                ("storage_seed", (CONTAINER_ID, self.workspace, storage_plan)),
+                ("storage_wait", CONTAINER_ID),
+                ("storage_export", (CONTAINER_ID, self.workspace, storage_plan)),
+                ("storage_finish", CONTAINER_ID),
+                ("wait", CONTAINER_ID),
+                ("logs", CONTAINER_ID),
+                ("remove", CONTAINER_ID),
+            ],
+        )
 
         explicitly_unenforced = DockerExecutor(
             self.engine,
@@ -920,6 +1217,137 @@ class DockerExecutorTests(unittest.TestCase):
             [operation for operation, _ in self.engine.calls],
             ["inspect", "create", "start", "remove"],
         )
+
+    def test_enforced_gateway_relays_from_tmpfs_and_relay_failure_stops_worker(
+        self,
+    ) -> None:
+        gateway = Path(self.temporary.name) / "gateway"
+        gateway.mkdir(mode=0o700)
+        for name in GATEWAY_FILE_NAMES:
+            path = gateway / name
+            path.touch(mode=0o600)
+            path.chmod(0o600)
+        storage = WorkerStorageSpec(max_bytes=64 * 1024 * 1024, max_inodes=4096)
+        profile = AgentProfileSpec.create(
+            image="agent:local",
+            command=["agent"],
+            workspace_mode=WorkspaceMode.COPY_ON_WRITE,
+            network_mode=NetworkMode.GATEWAY_ONLY,
+            gateway_capabilities=(GatewayCapability.RUN_DESCRIBE,),
+            worker_storage=storage.to_dict(),
+        )
+        request = SandboxRequest(
+            RUN_ID,
+            profile,
+            self.workspace,
+            RuntimeLaunch(profile.command),
+            {},
+            gateway,
+        )
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "2" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=storage.max_bytes,
+            max_inodes=storage.max_inodes,
+        )
+        executor = DockerExecutor(
+            self.engine,
+            uid=os.getuid(),
+            gid=os.getgid(),
+            storage_admission=lambda _request: authority,
+        )
+
+        executor.execute(request)
+
+        operations = [operation for operation, _ in self.engine.calls]
+        self.assertEqual(operations.count("storage_relay"), 1)
+        self.assertLess(
+            operations.index("storage_relay"), operations.index("storage_export")
+        )
+        plan = next(
+            value for operation, value in self.engine.calls if operation == "create"
+        )
+        assert isinstance(plan, SandboxPlan)
+        self.assertNotIn(str(gateway), "\n".join(plan.create_args))
+
+        class RelayFailureEngine(FakeDockerEngine):
+            def relay_gateway_requests(
+                self,
+                container_id: str,
+                gateway_directory: Path,
+                stop_event: threading.Event,
+            ) -> None:
+                self._call("storage_relay", (container_id, gateway_directory))
+                raise ExecutionError("relay failed")
+
+        failed_engine = RelayFailureEngine()
+        failed = DockerExecutor(
+            failed_engine,
+            uid=os.getuid(),
+            gid=os.getgid(),
+            storage_admission=lambda _request: authority,
+        )
+        with self.assertRaisesRegex(ExecutionError, "relay failed"):
+            failed.execute(request)
+        failed_operations = [operation for operation, _ in failed_engine.calls]
+        self.assertIn("stop", failed_operations)
+        self.assertEqual(failed_operations[-1], "remove")
+
+    def test_enforced_storage_rejects_invalid_evidence_and_exit_mismatch(self) -> None:
+        storage = WorkerStorageSpec(max_bytes=16 * 1024 * 1024, max_inodes=128)
+        profile = AgentProfileSpec.create(
+            image="agent:local",
+            command=["agent"],
+            workspace_mode=WorkspaceMode.COPY_ON_WRITE,
+            network_mode=NetworkMode.NONE,
+            worker_storage=storage.to_dict(),
+        )
+        request = SandboxRequest(
+            RUN_ID,
+            profile,
+            self.workspace,
+            RuntimeLaunch(profile.command),
+        )
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "4" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=storage.max_bytes,
+            max_inodes=storage.max_inodes,
+        )
+
+        class InvalidEvidenceEngine(FakeDockerEngine):
+            def seed_worker_storage(
+                self, container_id: str, workspace: Path, plan: object
+            ) -> dict[str, object]:
+                self._call("storage_seed", (container_id, workspace, plan))
+                return {"measurement": {}}
+
+        invalid_engine = InvalidEvidenceEngine()
+        invalid_executor = DockerExecutor(
+            invalid_engine,
+            uid=os.getuid(),
+            gid=os.getgid(),
+            storage_admission=lambda _request: authority,
+        )
+        with self.assertRaisesRegex(ExecutionError, "invalid seed evidence"):
+            invalid_executor.execute(request)
+        self.assertEqual(invalid_engine.calls[-1], ("remove", CONTAINER_ID))
+
+        class ExitMismatchEngine(FakeDockerEngine):
+            def wait_worker_storage(self, container_id: str) -> int:
+                self._call("storage_wait", container_id)
+                return 17
+
+        mismatch_engine = ExitMismatchEngine()
+        mismatch_executor = DockerExecutor(
+            mismatch_engine,
+            uid=os.getuid(),
+            gid=os.getgid(),
+            storage_admission=lambda _request: authority,
+        )
+        with self.assertRaisesRegex(ExecutionError, "does not match"):
+            mismatch_executor.execute(request)
+        self.assertEqual(mismatch_engine.calls[-1], ("remove", CONTAINER_ID))
 
     def test_wait_timeout_preserves_error_and_still_removes(self) -> None:
         failure = ExecutionError("Docker command timed out")
@@ -1272,6 +1700,390 @@ class DockerCLITests(unittest.TestCase):
         self.assertNotIn("stdin", call.kwargs)
         with self.assertRaisesRegex(ExecutionError, "container identifier"):
             self.client.publish_gateway_response("short", response, marker)
+
+    def test_quota_storage_streams_seed_and_export_through_fixed_helpers(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        workspace = Path(temporary.name) / "workspace"
+        workspace.mkdir()
+        (workspace / "file.txt").write_text("seed", encoding="utf-8")
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "2" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=64 * 1024 * 1024,
+            max_inodes=4096,
+        )
+        plan = WorkerStoragePlan(
+            authority=authority,
+            workspace_bytes=authority.max_bytes,
+            workspace_inodes=authority.max_inodes,
+            gateway_request_bytes=0,
+            gateway_request_inodes=0,
+            workspace_writable=True,
+            uid=os.getuid(),
+            gid=os.getgid(),
+        )
+        exported = io.BytesIO()
+        expected = write_workspace_archive(
+            workspace,
+            exported,
+            max_bytes=plan.workspace_bytes,
+            max_inodes=plan.workspace_inodes,
+        )
+        observed_seed = bytearray()
+        observed_commands: list[list[str]] = []
+        observed_arguments: list[dict[str, object]] = []
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            observed_commands.append(command)
+            observed_arguments.append(kwargs)
+            operation = command[-1] if command else ""
+            if "storage-seed" in command:
+                source = kwargs["stdin"]
+                assert hasattr(source, "read")
+                observed_seed.extend(source.read())  # type: ignore[union-attr]
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "measurement": expected,
+                            "enforcement": {
+                                "workspace": {
+                                    "filesystem": "tmpfs",
+                                    "max_bytes": plan.workspace_bytes,
+                                    "max_inodes": plan.workspace_inodes,
+                                },
+                                "gateway_request": None,
+                            },
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n",
+                    stderr="",
+                )
+            if operation == "storage-await":
+                return subprocess.CompletedProcess(
+                    command, 0, stdout='{"exit_code":0}\n', stderr=""
+                )
+            if "storage-export" in command:
+                self.assertIs(kwargs["text"], False)
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=exported.getvalue(), stderr=b""
+                )
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        client = DockerCLI(binary=Path("/usr/local/bin/docker"), runner=run)
+
+        seed = client.seed_worker_storage(CONTAINER_ID, workspace, plan)
+        self.assertEqual(seed["measurement"]["bytes"], 4)
+        self.assertEqual(
+            seed["enforcement"]["workspace"],
+            {
+                "filesystem": "tmpfs",
+                "max_bytes": plan.workspace_bytes,
+                "max_inodes": plan.workspace_inodes,
+            },
+        )
+        self.assertTrue(observed_seed)
+        self.assertEqual(client.wait_worker_storage(CONTAINER_ID), 0)
+        measurement = client.export_worker_storage(CONTAINER_ID, workspace, plan)
+        self.assertEqual(measurement["bytes"], 4)
+        client.finish_worker_storage(CONTAINER_ID)
+        self.assertEqual(
+            observed_commands,
+            [
+                [
+                    "/usr/local/bin/docker",
+                    "container",
+                    "exec",
+                    "--env",
+                    "PYTHONHOME=",
+                    "--env",
+                    "PYTHONPATH=",
+                    "--workdir",
+                    "/",
+                    "--user",
+                    "0:0",
+                    "--interactive",
+                    CONTAINER_ID,
+                    "/usr/local/bin/magic-glass-box-worker",
+                    "storage-seed",
+                    "--max-bytes",
+                    str(plan.workspace_bytes),
+                    "--max-inodes",
+                    str(plan.workspace_inodes),
+                    "--uid",
+                    str(plan.uid),
+                    "--gid",
+                    str(plan.gid),
+                    "--gateway-max-bytes",
+                    "0",
+                    "--gateway-max-inodes",
+                    "0",
+                    "--writable-workspace",
+                ],
+                [
+                    "/usr/local/bin/docker",
+                    "container",
+                    "exec",
+                    "--env",
+                    "PYTHONHOME=",
+                    "--env",
+                    "PYTHONPATH=",
+                    "--workdir",
+                    "/",
+                    "--user",
+                    "0:0",
+                    CONTAINER_ID,
+                    "/usr/local/bin/magic-glass-box-worker",
+                    "storage-await",
+                ],
+                [
+                    "/usr/local/bin/docker",
+                    "container",
+                    "exec",
+                    "--env",
+                    "PYTHONHOME=",
+                    "--env",
+                    "PYTHONPATH=",
+                    "--workdir",
+                    "/",
+                    "--user",
+                    "0:0",
+                    CONTAINER_ID,
+                    "/usr/local/bin/magic-glass-box-worker",
+                    "storage-export",
+                    "--max-bytes",
+                    str(plan.workspace_bytes),
+                    "--max-inodes",
+                    str(plan.workspace_inodes),
+                ],
+                [
+                    "/usr/local/bin/docker",
+                    "container",
+                    "exec",
+                    "--env",
+                    "PYTHONHOME=",
+                    "--env",
+                    "PYTHONPATH=",
+                    "--workdir",
+                    "/",
+                    "--user",
+                    "0:0",
+                    CONTAINER_ID,
+                    "/usr/local/bin/magic-glass-box-worker",
+                    "storage-finish",
+                ],
+            ],
+        )
+        self.assertEqual(
+            [arguments["timeout"] for arguments in observed_arguments],
+            [client.run_timeout, client.run_timeout, client.run_timeout, 30.0],
+        )
+        self.assertEqual(
+            [arguments["check"] for arguments in observed_arguments],
+            [False, False, False, False],
+        )
+        self.assertEqual(
+            [arguments["text"] for arguments in observed_arguments],
+            [True, True, False, True],
+        )
+        self.assertIsNot(observed_arguments[0]["stdin"], subprocess.DEVNULL)
+        self.assertIs(observed_arguments[1]["stdin"], subprocess.DEVNULL)
+        self.assertIs(observed_arguments[2]["stdin"], subprocess.DEVNULL)
+        self.assertIs(observed_arguments[3]["stdin"], subprocess.DEVNULL)
+        self.assertEqual((workspace / "file.txt").read_text(), "seed")
+
+    def test_quota_storage_rejects_forged_measurement_and_mount_evidence(self) -> None:
+        authority = WorkerStorageAuthority(
+            reservation_id="wsr_" + "3" * 32,
+            backend="docker_tmpfs_v1",
+            max_bytes=16 * 1024 * 1024,
+            max_inodes=128,
+        )
+        plan = WorkerStoragePlan(
+            authority=authority,
+            workspace_bytes=12 * 1024 * 1024,
+            workspace_inodes=120,
+            gateway_request_bytes=4 * 1024 * 1024,
+            gateway_request_inodes=8,
+            workspace_writable=True,
+            uid=os.getuid(),
+            gid=os.getgid(),
+        )
+        valid = {
+            "measurement": {
+                "bytes": 4,
+                "inodes": 1,
+                "sha256": "a" * 64,
+            },
+            "enforcement": {
+                "workspace": {
+                    "filesystem": "tmpfs",
+                    "max_bytes": plan.workspace_bytes,
+                    "max_inodes": plan.workspace_inodes,
+                },
+                "gateway_request": {
+                    "filesystem": "tmpfs",
+                    "max_bytes": plan.gateway_request_bytes,
+                    "max_inodes": plan.gateway_request_inodes,
+                },
+            },
+        }
+        self.assertEqual(
+            DockerCLI._storage_seed_evidence(json.dumps(valid), plan=plan),
+            valid,
+        )
+        for measured_bytes, measured_inodes in (
+            (0, 0),
+            (plan.workspace_bytes, plan.workspace_inodes),
+        ):
+            with self.subTest(
+                measured_bytes=measured_bytes,
+                measured_inodes=measured_inodes,
+            ):
+                self.assertEqual(
+                    DockerCLI._storage_measurement(
+                        json.dumps(
+                            {
+                                "bytes": measured_bytes,
+                                "inodes": measured_inodes,
+                                "sha256": "f" * 64,
+                            }
+                        ),
+                        max_bytes=plan.workspace_bytes,
+                        max_inodes=plan.workspace_inodes,
+                    ),
+                    {
+                        "bytes": measured_bytes,
+                        "inodes": measured_inodes,
+                        "sha256": "f" * 64,
+                    },
+                )
+
+        for field, replacement in (
+            ("bytes", -1),
+            ("bytes", plan.workspace_bytes + 1),
+            ("bytes", "0"),
+            ("inodes", -1),
+            ("inodes", plan.workspace_inodes + 1),
+            ("inodes", True),
+            ("sha256", 1),
+        ):
+            measurement_candidate: dict[str, object] = {
+                "bytes": 0,
+                "inodes": 0,
+                "sha256": "f" * 64,
+            }
+            measurement_candidate[field] = replacement
+            with (
+                self.subTest(field=field, replacement=replacement),
+                self.assertRaisesRegex(ExecutionError, "evidence"),
+            ):
+                DockerCLI._storage_measurement(
+                    json.dumps(measurement_candidate),
+                    max_bytes=plan.workspace_bytes,
+                    max_inodes=plan.workspace_inodes,
+                )
+
+        invalid_values = []
+        for path, replacement in (
+            (("measurement", "bytes"), True),
+            (("measurement", "sha256"), "not-a-digest"),
+            (("enforcement", "workspace", "filesystem"), "ext4"),
+            (("enforcement", "gateway_request", "max_inodes"), 9),
+        ):
+            candidate = json.loads(json.dumps(valid))
+            target = candidate
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = replacement
+            invalid_values.append(candidate)
+        invalid_values.append({"measurement": valid["measurement"]})
+
+        for candidate in invalid_values:
+            with (
+                self.subTest(candidate=candidate),
+                self.assertRaisesRegex(ExecutionError, "evidence|enforcement"),
+            ):
+                DockerCLI._storage_seed_evidence(
+                    json.dumps(candidate),
+                    plan=plan,
+                )
+        with self.assertRaisesRegex(ExecutionError, "evidence"):
+            DockerCLI._storage_seed_evidence("not-json", plan=plan)
+
+    def test_gateway_relay_clears_commit_before_replacing_request(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        gateway = Path(temporary.name)
+        request_path = gateway / GATEWAY_REQUEST_NAME
+        marker_path = gateway / GATEWAY_REQUEST_READY_NAME
+        request_path.write_bytes(b"old request")
+        marker_path.write_bytes(b"old marker")
+        request_path.chmod(0o600)
+        marker_path.chmod(0o600)
+        observations: list[tuple[bytes, bytes]] = []
+
+        def fsync(_descriptor: int) -> None:
+            observations.append((request_path.read_bytes(), marker_path.read_bytes()))
+
+        with mock.patch("magic_glass_box.executor.os.fsync", side_effect=fsync):
+            DockerCLI._publish_gateway_request(
+                gateway,
+                b"new request",
+                b"new marker",
+            )
+
+        self.assertEqual(
+            observations,
+            [
+                (b"old request", b""),
+                (b"new request", b""),
+                (b"new request", b"new marker"),
+            ],
+        )
+
+    def test_gateway_request_publish_accepts_exact_bounds_and_rejects_unsafe_mailboxes(
+        self,
+    ) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        gateway = Path(temporary.name)
+        request_path = gateway / GATEWAY_REQUEST_NAME
+        marker_path = gateway / GATEWAY_REQUEST_READY_NAME
+        for path in (request_path, marker_path):
+            path.touch(mode=0o600)
+
+        for request, marker in (
+            (b"x" * MAX_GATEWAY_REQUEST_BYTES, b"m"),
+            (b"", b"m" * MAX_GATEWAY_MARKER_BYTES),
+        ):
+            with self.subTest(request_length=len(request), marker_length=len(marker)):
+                DockerCLI._publish_gateway_request(gateway, request, marker)
+                self.assertEqual(request_path.read_bytes(), request)
+                self.assertEqual(marker_path.read_bytes(), marker)
+
+        for request, marker in (
+            (b"x" * (MAX_GATEWAY_REQUEST_BYTES + 1), b"m"),
+            (b"", b""),
+            (b"", b"m" * (MAX_GATEWAY_MARKER_BYTES + 1)),
+        ):
+            with (
+                self.subTest(request_length=len(request), marker_length=len(marker)),
+                self.assertRaisesRegex(ExecutionError, "size bounds"),
+            ):
+                DockerCLI._publish_gateway_request(gateway, request, marker)
+
+        request_path.chmod(0o644)
+        with self.assertRaisesRegex(ExecutionError, "unsafe"):
+            DockerCLI._publish_gateway_request(gateway, b"request", b"marker")
+        request_path.chmod(0o600)
+        hardlink = gateway / "marker-link"
+        os.link(marker_path, hardlink)
+        with self.assertRaisesRegex(ExecutionError, "unsafe"):
+            DockerCLI._publish_gateway_request(gateway, b"request", b"marker")
 
     def test_lists_managed_containers_by_exact_run_label(self) -> None:
         second = "c" * 64

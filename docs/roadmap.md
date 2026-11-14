@@ -3402,8 +3402,8 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A.1 storage authority is complete and M19A.2 is next,
-followed by M19A.3 and M19B**
+**Status: active; M19A.1 and M19A.2 are complete, with M19A.3 next and
+M19B following**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3434,6 +3434,26 @@ classified as 134 SQLite case-only equivalents and 73 diagnostic-only label or
 message rewrites. This checkpoint remains accounting authority, not filesystem
 enforcement: M19A.2 must activate it through the hard-quota transport before
 the unenforced-storage escape can be retired.
+
+M19A.2 completed on 2026-11-13. Enforced Docker workers no longer receive a
+host workspace bind: one exact admitted authority is partitioned between a
+quota-backed `/workspace` tmpfs and, when needed, a separate worker-writable
+gateway request tmpfs. A fixed image-owned root supervisor seeds a
+deterministic bounded archive, verifies the actual filesystem and byte/inode
+limits from kernel evidence, drops the agent to the non-root run identity,
+stops every remaining process with that identity, and exports a stopped
+copy-on-write tree through the same bounded validation boundary. Trusted
+control and response carriers remain separate from worker-writable capacity.
+Local Docker checks proved deletion/change/addition round trips, exact byte and
+inode exhaustion, process-group escape cleanup, and the gateway partition plus
+committed-request relay. The serial gate passes 1,815 tests at 86%
+branch-aware coverage. A survivor-driven focused mutation campaign killed
+1,371 of 1,640 checked mutants (83.60%); eight additional invalid-guard or
+reversed-wait mutants timed out and are not counted as kills. The freshly
+regenerated archive slice killed 65 of 76 mutants (85.53%). M19A.3 still owns
+durable reservation activation/release, restart reconciliation, and the
+retained milestone proof; this checkpoint alone does not retire the explicit
+unenforced escape.
 
 - Replace the interim local-executor storage escape with a quota-backed worker
   storage transport or admission controller that enforces aggregate byte and

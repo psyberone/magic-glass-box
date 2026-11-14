@@ -84,19 +84,17 @@ whose size still matches a baseline file must be hashed to determine whether
 they changed, but the total bytes capture will hash are capped at the 512 MiB
 snapshot ceiling plus the 64 MiB change allowance.
 
-These are capture and retention bounds, not a portable hard disk quota on the
-live workspace. A copy-on-write workspace is currently a host bind mount, and
-Docker cannot apply an aggregate size limit to that mount consistently across
-supported hosts. The executor therefore refuses to launch a worker with a
-writable workspace or gateway carrier unless a trusted embedding supplies a
-positive storage-admission decision. M19A.1 supplies the durable authority
-ledger described in [worker-storage.md](worker-storage.md), but no quota-backed
-transport yet. Its `--allow-unenforced-worker-storage` option is an explicit
-operator acceptance that a worker can consume more host bytes or inodes while
-it is running before capture rejects its output; the option does not enforce a
-limit. Deployments using that escape must place the workspace and gateway roots
-on an operator-managed quota-limited filesystem when a hard runtime ceiling is
-required. Magic Glass Box does not claim to provide that ceiling itself yet.
+Capture and retention bounds are not themselves a hard disk quota on the live
+workspace. M19A.2's enforced Docker path instead seeds the host tree into a
+private tmpfs, partitions one exact authority over that workspace and the
+gateway request mailbox, verifies the kernel-reported byte/inode limits, and
+exports only after the non-root worker and its descendants have stopped. The
+worker never receives the host workspace path. M19A.3 still must connect that
+transport to the durable M19A.1 reservation lifecycle. Until then,
+`--allow-unenforced-worker-storage` remains an explicit operator acceptance
+that a host-bind worker can consume more bytes or inodes while it is running
+before capture rejects its output; the option does not enforce a limit and
+cannot satisfy the milestone proof.
 
 Captured paths use the shared repository-path contract: UTF-8 relative POSIX
 paths, at most 4,096 bytes and 128 components, with no empty, `.`/`..`,

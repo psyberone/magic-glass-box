@@ -489,23 +489,31 @@ store; neither the result artifact nor a worker gains that authority. See
 [results.md](results.md) and [candidates.md](candidates.md).
 
 The Docker boundary rejects images with Dockerfile-declared volumes, validates
-host paths before mounting them, runs as the host's non-root numeric identity,
-uses a read-only root filesystem, drops all capabilities, applies resource
-ceilings, and bounds local logs. Runtime output has a 24 MiB read/parser cap
-over Docker's two rotating 10 MiB local log files; small Docker control
-responses retain a 1 MiB cap. Both `none` and `gateway_only` use Docker network
-policy `none`; `gateway_only` adds a private committed-file mailbox.
+host paths, uses a read-only root filesystem, applies resource ceilings, and
+bounds local logs. A read-only direct launch runs as the host's non-root numeric
+identity with every capability dropped. An enforced writable launch instead
+starts one fixed image-owned supervisor as root with only `CHOWN`,
+`DAC_OVERRIDE`, `KILL`, `SETGID`, and `SETUID`. It seeds and verifies private
+tmpfs mounts, starts the agent child under the same non-root numeric identity,
+then kills and waits out every remaining process of that UID before export.
+Those capabilities, the host workspace, and Docker authority never enter the
+agent process. Runtime output has a 24 MiB read/parser cap over Docker's two
+rotating 10 MiB local log files; small Docker control responses retain a 1 MiB
+cap. Both `none` and `gateway_only` use Docker network policy `none`;
+`gateway_only` adds a private committed-file mailbox.
 Bundled vendor adapters put a loopback-only HTTP bridge inside that same
 network namespace. It translates the vendor protocol to serialized mailbox
 operations. MGB turns an authorized mailbox operation into one strict connector
 invocation; only the separately launched connector owns an upstream socket or
 reusable provider credential.
-Only the fixed request payload and request commit bind files are worker-
-writable. Responses are installed through bounded Docker stdin in a dedicated
-root-owned container tmpfs; the non-root worker can read but cannot modify
-them. This avoids relying on host-to-container bind rewrite coherence while
-preserving `--network none`. Sequence, size, and SHA-256 commitments prevent
-torn reads and stale response confusion.
+Only the fixed request payload and request commit files are worker-writable.
+Under enforced storage they live in their own byte/inode-bounded tmpfs and a
+fixed helper relays committed frames; there is no request-path bind mount.
+Responses are installed through bounded Docker stdin in a separate root-owned
+container tmpfs; the non-root worker can read but cannot modify them. This
+avoids relying on host-to-container bind rewrite coherence while preserving
+`--network none`. Sequence, size, and SHA-256 commitments prevent torn reads
+and stale response confusion.
 The retired `krab_only` mode fails closed.
 
 The gateway binds run identity outside the agent-controlled request. Its

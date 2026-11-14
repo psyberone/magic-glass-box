@@ -91,6 +91,9 @@ MAX_GATEWAY_DELIVERY_BYTES = (
     + MAX_GATEWAY_RESPONSE_BYTES
     + MAX_GATEWAY_MARKER_BYTES
 )
+MAX_GATEWAY_REQUEST_DELIVERY_BYTES = (
+    GATEWAY_DELIVERY_HEADER_BYTES + MAX_GATEWAY_REQUEST_BYTES + MAX_GATEWAY_MARKER_BYTES
+)
 RUN_ID_RE = re.compile(r"^run_[0-9a-f]{32}$")
 INTERACTION_ID_RE = re.compile(r"^int_[0-9a-f]{32}$")
 ASSIGNMENT_ID_RE = re.compile(r"^was_[0-9a-f]{32}$")
@@ -131,6 +134,41 @@ def decode_gateway_delivery(frame: bytes) -> tuple[bytes, bytes]:
     marker_size = len(frame) - marker_offset
     if not 1 <= marker_size <= MAX_GATEWAY_MARKER_BYTES:
         raise GatewayError("gateway delivery frame is invalid")
+    return frame[GATEWAY_DELIVERY_HEADER_BYTES:marker_offset], frame[marker_offset:]
+
+
+def encode_gateway_request_delivery(request: bytes, marker: bytes) -> bytes:
+    """Frame one possibly torn request commit for the trusted host relay."""
+
+    if (
+        not isinstance(request, bytes)
+        or len(request) > MAX_GATEWAY_REQUEST_BYTES
+        or not isinstance(marker, bytes)
+        or not 1 <= len(marker) <= MAX_GATEWAY_MARKER_BYTES
+    ):
+        raise GatewayError("gateway request delivery is outside its size bounds")
+    return (
+        len(request).to_bytes(GATEWAY_DELIVERY_HEADER_BYTES, "big") + request + marker
+    )
+
+
+def decode_gateway_request_delivery(frame: bytes) -> tuple[bytes, bytes]:
+    """Decode one relayed request without accepting trailing data."""
+
+    if (
+        not isinstance(frame, bytes)
+        or not GATEWAY_DELIVERY_HEADER_BYTES + 1
+        <= len(frame)
+        <= MAX_GATEWAY_REQUEST_DELIVERY_BYTES
+    ):
+        raise GatewayError("gateway request delivery frame is invalid")
+    request_size = int.from_bytes(frame[:GATEWAY_DELIVERY_HEADER_BYTES], "big")
+    if not 0 <= request_size <= MAX_GATEWAY_REQUEST_BYTES:
+        raise GatewayError("gateway request delivery frame is invalid")
+    marker_offset = GATEWAY_DELIVERY_HEADER_BYTES + request_size
+    marker_size = len(frame) - marker_offset
+    if not 1 <= marker_size <= MAX_GATEWAY_MARKER_BYTES:
+        raise GatewayError("gateway request delivery frame is invalid")
     return frame[GATEWAY_DELIVERY_HEADER_BYTES:marker_offset], frame[marker_offset:]
 
 

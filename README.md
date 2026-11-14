@@ -327,12 +327,15 @@ escalation discovery (default 240; range 12 through 1,024), with fixed shares
 and durable cursors so a large category cannot starve the others across
 restarts.
 
-Worker launches fail closed by default because the current host-bind workspace
-and gateway carrier have no portable aggregate byte or inode quota. The
-`--allow-unenforced-worker-storage` examples above are a conscious operator
-risk acceptance, not an enforcement claim. A trusted embedding may instead
-provide quota-backed storage admission. Milestone 19 carries a native
-quota-backed transport forward.
+Worker launches fail closed by default unless a trusted embedding supplies one
+exact quota reservation. M19A.2 provides the reference Docker transport: it
+seeds a private workspace tmpfs, partitions the same reservation over the
+worker-writable gateway request mailbox, verifies the kernel-reported tmpfs
+byte/inode ceilings, and exports a stopped bounded tree without exposing either
+host path to the worker. The checked-in CLI/service path does not activate and
+release the durable reservation yet; that is M19A.3. The
+`--allow-unenforced-worker-storage` examples above therefore remain a conscious
+operator risk acceptance, not an enforcement claim.
 
 The supervision policy is optional. Omitting it keeps the run manual even when
 the supervisor service is running. Opted-in queued work, answered replacement
