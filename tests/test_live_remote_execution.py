@@ -62,6 +62,30 @@ class M15LiveRemoteExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(proof.LiveProofError, "private"):
             proof.load_connection_config(config)
 
+    def test_drop_wrapper_retains_private_bounded_dispatch_diagnostic(self) -> None:
+        proof = load_live_proof_module()
+        ssh = self.root / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\nprintf 'bounded remote failure\\n' >&2\nexit 2\n",
+            encoding="utf-8",
+        )
+        ssh.chmod(0o700)
+        wrapper = self.root / "ssh-drop-first-response"
+        marker = self.root / "submit-response-discarded"
+
+        proof._write_drop_wrapper(wrapper, ssh_binary=str(ssh), marker=marker)
+        completed = subprocess.run(  # noqa: S603 - private fixed test helper.
+            [str(wrapper)],
+            capture_output=True,
+            check=False,
+        )
+
+        diagnostic = self.root / "submit-response-discarded.stderr"
+        self.assertEqual(completed.returncode, 2)
+        self.assertFalse(marker.exists())
+        self.assertEqual(diagnostic.read_bytes(), b"bounded remote failure\n")
+        self.assertEqual(diagnostic.stat().st_mode & 0o777, 0o600)
+
     def test_scan_reports_labels_without_returning_sensitive_values(self) -> None:
         proof = load_live_proof_module()
         clean = self.root / "clean"

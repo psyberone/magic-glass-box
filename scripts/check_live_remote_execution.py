@@ -426,17 +426,21 @@ def _prepare_candidate(
 
 
 def _write_drop_wrapper(destination: Path, *, ssh_binary: str, marker: Path) -> None:
+    diagnostic = marker.with_name(marker.name + ".stderr")
     script = "\n".join(
         (
             "#!/bin/sh",
             "set -eu",
             f"marker={shlex.quote(str(marker))}",
+            f"diagnostic={shlex.quote(str(diagnostic))}",
             'if [ ! -e "$marker" ]; then',
             "  set +e",
-            f'  {shlex.quote(ssh_binary)} "$@" >/dev/null',
+            "  (umask 077; ulimit -f 32; "
+            f'{shlex.quote(ssh_binary)} "$@" >/dev/null 2>"$diagnostic")',
             "  status=$?",
             "  set -e",
             '  if [ "$status" -eq 0 ]; then',
+            '    rm -f "$diagnostic"',
             '    (umask 077; : > "$marker")',
             "    exit 255",
             "  fi",
