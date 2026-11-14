@@ -112,12 +112,18 @@ def _copy_exact(
 
 
 def _validated_tar_stream(
-    archive: bytes, *, max_bytes: int, max_paths: int
+    archive: bytes,
+    *,
+    max_bytes: int,
+    max_paths: int,
+    spool_directory: Path,
 ) -> tempfile.SpooledTemporaryFile[bytes]:
     """Decompress and frame-check tar input before tarfile parses extensions."""
 
     stream: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(  # noqa: SIM115 - ownership is transferred to the caller
-        max_size=min(max_bytes, 1024 * 1024), mode="w+b"
+        max_size=min(max_bytes, 1024 * 1024),
+        mode="w+b",
+        dir=spool_directory,
     )
     expanded = [0]
     expanded_limit = (
@@ -870,7 +876,10 @@ class CandidateArchiveMaterializer:
             raise RemoteRunnerError("candidate archive encoding is invalid")
         try:
             validated = _validated_tar_stream(
-                archive, max_bytes=max_bytes, max_paths=max_paths
+                archive,
+                max_bytes=max_bytes,
+                max_paths=max_paths,
+                spool_directory=destination.parent,
             )
             source = tarfile.open(fileobj=validated, mode="r|")  # noqa: SIM115
         except (OSError, tarfile.TarError) as exc:

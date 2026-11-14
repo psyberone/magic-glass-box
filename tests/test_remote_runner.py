@@ -1362,6 +1362,25 @@ class CandidateArchiveBoundaryTests(unittest.TestCase):
             )
             self.assertEqual((destination / "nested/file.txt").read_bytes(), b"safe")
 
+    def test_archive_spool_uses_the_private_destination_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            destination = root / "job" / "workspace"
+            destination.mkdir(parents=True)
+            blocked_global_temp = root / "not-a-directory"
+            blocked_global_temp.write_bytes(b"blocked")
+            archive = self.archive([("large.bin", b"x" * (2 * 1024 * 1024), "file")])
+
+            with patch(
+                "magic_glass_box.remote_runner.tempfile.tempdir",
+                str(blocked_global_temp),
+            ):
+                CandidateArchiveMaterializer().materialize(archive, destination)
+
+            self.assertEqual(
+                (destination / "large.bin").stat().st_size, 2 * 1024 * 1024
+            )
+
     def test_archive_rejects_traversal_special_files_and_leaf_aliases(self) -> None:
         cases = (
             [("../escape", b"bad", "file")],
