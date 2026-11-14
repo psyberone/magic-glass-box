@@ -144,6 +144,14 @@ magic-glass-box-remote-runner inspect \
   --config /srv/magic-glass-box/remote-runner.json
 ```
 
+Milestone 19B also provides an in-progress appliance deployment. Its schema-2
+example is `examples/remote-runner-appliance-config.json`, and
+`docker/remote-runner-appliance.Dockerfile` builds the pinned controller image.
+`make live-remote-appliance` proves the local image/identity checkpoint. Until
+the forced-SSH and full remote proof in
+`docs/containerized-runner-appliance.md` pass, the host-installed deployment
+above remains the accepted remote implementation.
+
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret
 credential identity:

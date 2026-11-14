@@ -718,6 +718,21 @@ The proof needs no credential and makes no provider request. See
 [docs/worker-storage.md](docs/worker-storage.md) for the authority and recovery
 contract.
 
+The in-progress M19B controller appliance has a retained local packaging and
+identity proof:
+
+```console
+docker build --file docker/remote-runner-appliance.Dockerfile \
+  --tag magic-glass-box/remote-runner:m19b-dev .
+make live-remote-appliance
+```
+
+This starts the exact image as a non-root, read-only, networkless controller
+and verifies its immutable deployment identity. It is not yet the forced-SSH
+remote acceptance proof; the M15 host-installed runner remains the accepted
+remote deployment until that proof passes. See
+[docs/containerized-runner-appliance.md](docs/containerized-runner-appliance.md).
+
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected
 GitHub account, and an explicit acknowledgment; it leaves a merged pull request

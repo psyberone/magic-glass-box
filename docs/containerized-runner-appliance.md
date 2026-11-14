@@ -1,7 +1,8 @@
 # Containerized remote runner appliance
 
-**Status: design only; planned Milestone 19B after quota-backed worker storage
-admission and the first reusable-template delivery.**
+**Status: active Milestone 19B. Checkpoint 1 packages and locally proves the
+controller image and deployment-identity contract; forced-SSH deployment and
+the complete remote acceptance proof remain.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -154,3 +155,35 @@ admission proof:
 Until that proof passes, the M15 host-installed runner remains the accepted
 implementation and this document makes no portability or security claim for
 the appliance deployment.
+
+## Implemented checkpoint 1
+
+The first checkpoint keeps the M15 request and job protocol unchanged while
+establishing the object that later deployment checks will bind:
+
+- remote-runner configuration schema 2 records the immutable controller image,
+  protocol, private-state identity, engine mode, and controller ceilings;
+- inspection returns canonical configuration and deployment digests without
+  returning private paths or recipe commands;
+- `host_authority` mode is invalid unless its explicit acceptance bit is true,
+  while `rootless` mode rejects that acceptance bit rather than silently
+  carrying a stale exception;
+- the pinned controller image contains MGB plus Docker and Git clients, runs as
+  numeric user `65532:65532`, and holds as a long-lived controller process;
+  `docker exec` will enter separate `inspect` or `invoke` processes, never run
+  jobs inside PID 1; and
+- `make live-remote-appliance` creates fresh private configuration/state
+  volumes and proves a read-only, networkless, resource-bounded controller can
+  start and report the exact immutable image and deployment identity.
+
+The smoke proof deliberately labels the local ordinary Docker engine as
+explicitly accepted host-authority mode. It is not the M19B SSH proof and does
+not establish rootless isolation, forced-command behavior, remote restart,
+job-to-job isolation, or the full M15 recovery matrix. Those remain required
+before this document's acceptance proof or M19 can be marked complete.
+
+The checkpoint's serial gate passes 1,833 tests at 86% aggregate branch-aware
+coverage. The isolated deployment-authority module is at 100% coverage; a
+focused mutation pass killed 134 of 149 mutants (89.93%), with the 15 survivors
+limited to diagnostic exception text or behaviorally equivalent encoding and
+canonicalization changes.

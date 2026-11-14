@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from .domain import (
 from .execution import (
     EXECUTION_ID_RE,
     MAX_EXECUTION_ARTIFACT_BYTES,
+    OBJECT_FORMAT_LENGTHS,
     ExecutionEvidenceResult,
     ExecutionJobSpec,
     ExecutionStatusResult,
@@ -47,6 +49,7 @@ from .path_safety import (
     validate_symlink_graph,
     validate_symlink_target,
 )
+from .remote_appliance import RemoteApplianceError, RemoteRunnerDeployment
 from .results import ResultError, WorkspaceResultStore
 
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -459,9 +462,11 @@ class RemoteRunnerConfig:
     git_binary: Path
     repositories: frozenset[str]
     recipes: Mapping[str, RemoteRecipe]
+    configuration_sha256: str
+    deployment: RemoteRunnerDeployment | None = None
 
     def identity(self) -> dict[str, object]:
-        return {
+        identity: dict[str, object] = {
             "recipes": [
                 {
                     "image_id": recipe.image_id,
@@ -473,33 +478,42 @@ class RemoteRunnerConfig:
                 )
             ],
             "repositories": sorted(self.repositories),
-            "schema_version": 1,
+            "schema_version": 1 if self.deployment is None else 2,
         }
+        if self.deployment is not None:
+            identity["deployment"] = self.deployment.identity(
+                configuration_sha256=self.configuration_sha256,
+                max_candidate_archive_bytes=MAX_CANDIDATE_ARCHIVE_BYTES,
+                supported_object_formats=sorted(OBJECT_FORMAT_LENGTHS),
+            )
+        return identity
 
 
 def load_remote_config(path: Path) -> RemoteRunnerConfig:
-    document = _strict_json(
-        _private_file(
-            path,
-            subject="remote runner configuration",
-            maximum=MAX_CONFIG_BYTES,
-        ),
+    raw = _private_file(
+        path,
         subject="remote runner configuration",
+        maximum=MAX_CONFIG_BYTES,
     )
+    document = _strict_json(raw, subject="remote runner configuration")
+    schema_version = document.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version not in {1, 2}:
+        raise RemoteRunnerError("remote runner configuration version is invalid")
+    fields = {
+        "schema_version",
+        "state_directory",
+        "docker_binary",
+        "git_binary",
+        "repositories",
+        "recipes",
+    }
+    if schema_version == 2:
+        fields.add("deployment")
     item = _exact(
         document,
-        fields={
-            "schema_version",
-            "state_directory",
-            "docker_binary",
-            "git_binary",
-            "repositories",
-            "recipes",
-        },
+        fields=fields,
         subject="remote runner configuration",
     )
-    if isinstance(item["schema_version"], bool) or item["schema_version"] != 1:
-        raise RemoteRunnerError("remote runner configuration version is invalid")
     raw_repositories = item["repositories"]
     raw_recipes = item["recipes"]
     if (
@@ -531,7 +545,18 @@ def load_remote_config(path: Path) -> RemoteRunnerConfig:
         git_binary=_trusted_executable(item["git_binary"], field="Git binary"),
         repositories=frozenset(repositories),
         recipes=recipes,
+        configuration_sha256=hashlib.sha256(
+            canonical_json(document).encode("utf-8")
+        ).hexdigest(),
+        deployment=_deployment(item["deployment"]) if schema_version == 2 else None,
     )
+
+
+def _deployment(value: object) -> RemoteRunnerDeployment:
+    try:
+        return RemoteRunnerDeployment.from_mapping(value)
+    except RemoteApplianceError as exc:
+        raise RemoteRunnerError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -1896,12 +1921,36 @@ def default_config_path() -> Path:
     return Path.home() / ".config" / "magic-glass-box" / "remote-runner.json"
 
 
+def hold_appliance_controller(config: RemoteRunnerConfig) -> None:
+    """Keep the inspected appliance alive while invocations enter via docker exec."""
+    if config.deployment is None:
+        raise RemoteRunnerError("controller requires an appliance configuration")
+    stopped = False
+
+    def stop(_signum: int, _frame: object) -> None:
+        nonlocal stopped
+        stopped = True
+
+    previous_term = signal.signal(signal.SIGTERM, stop)
+    previous_int = signal.signal(signal.SIGINT, stop)
+    try:
+        while not stopped:
+            signal.pause()
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="magic-glass-box-remote-runner",
         description="Run pinned validation recipes on an operator-owned host.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    controller = commands.add_parser(
+        "controller", help="Hold one configured appliance controller"
+    )
+    controller.add_argument("--config", type=Path, default=default_config_path())
     inspect = commands.add_parser("inspect", help="Show non-secret runner identity")
     inspect.add_argument("--config", type=Path, default=default_config_path())
     invoke = commands.add_parser("invoke", help="Handle one bounded provider request")
@@ -1916,6 +1965,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         config = load_remote_config(args.config)
+        if args.command == "controller":
+            hold_appliance_controller(config)
+            return 0
         if args.command == "inspect":
             result: object = {"runner": config.identity(), "status": "configured"}
         elif args.command == "invoke":

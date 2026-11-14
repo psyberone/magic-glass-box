@@ -3505,6 +3505,23 @@ a dedicated forced key. SSH becomes a framed transport into one exact
 controller container rather than a way to invoke installed MGB or toolchain
 commands on the host.
 
+Checkpoint 1 is implemented. Remote-runner configuration schema 2 binds an
+immutable controller image, canonical configuration digest, persistent-state
+identity, protocol version, engine mode, and controller limits. Host-authority
+mode requires an explicit acceptance bit and rootless mode refuses that bit.
+The pinned image installs the MGB runner plus Docker/Git clients, runs as
+numeric non-root, and holds a long-lived controller while invocations remain
+separate fixed `docker exec` processes. The retained local appliance smoke
+starts it with a read-only root, no network, private seeded state, and exact
+resource bounds, then verifies the image and deployment identities from inside
+the live controller. This is packaging and local identity proof only; it does
+not yet satisfy the forced-SSH or full remote milestone exit. The checkpoint
+gate passes 1,833 tests at 86% aggregate branch-aware coverage; the isolated
+deployment authority is at 100% coverage and its focused mutation campaign
+killed 134 of 149 mutants (89.93%). The 15 survivors are diagnostic exception
+text substitutions or behaviorally equivalent encoding/canonicalization
+changes.
+
 - Pin the forced command to `docker exec -i` against one exact controller
   container ID and one fixed runner entrypoint. Ignore caller command text,
   environment, TTY, forwarding, and container selection.

@@ -9,4 +9,5 @@
 !docker/
 !docker/m15-remote-proof.Dockerfile
 !docker/m15_remote_proof.py
+!docker/remote-runner-appliance.Dockerfile
 !docker/runtime-proof.Dockerfile

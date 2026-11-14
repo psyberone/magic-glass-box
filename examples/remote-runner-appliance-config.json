@@ -1,0 +1,30 @@
+{
+  "deployment": {
+    "accept_host_authority": false,
+    "controller_cpu_millis": 2000,
+    "controller_image_id": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+    "controller_memory_bytes": 536870912,
+    "controller_pids_limit": 128,
+    "engine_mode": "rootless",
+    "protocol_version": 1,
+    "state_identity": "7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "docker_binary": "/usr/bin/docker",
+  "git_binary": "/usr/bin/git",
+  "recipes": {
+    "quality": {
+      "command": ["make", "quality"],
+      "cpu_millis": 2000,
+      "image_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "max_artifact_bytes": 1048576,
+      "max_artifacts": 1000,
+      "memory_bytes": 2147483648,
+      "pids_limit": 256,
+      "stop_seconds": 10,
+      "timeout_seconds": 1800
+    }
+  },
+  "repositories": ["acme/widgets"],
+  "schema_version": 2,
+  "state_directory": "/var/lib/magic-glass-box"
+}

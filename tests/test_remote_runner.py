@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,7 @@ from magic_glass_box.remote_runner import (
     RemoteRunner,
     RemoteRunnerError,
     handle_request,
+    hold_appliance_controller,
     load_remote_config,
 )
 from magic_glass_box.remote_runner import build_parser as build_remote_parser
@@ -36,6 +38,7 @@ from magic_glass_box.remote_runner import main as remote_runner_main
 BASE = "a" * 40
 HEAD = "b" * 40
 IMAGE_ID = "sha256:" + "5" * 64
+CONTROLLER_IMAGE_ID = "sha256:" + "6" * 64
 EXECUTION_ID = "rex_" + "9" * 32
 DEADLINE = "2099-01-01T00:00:00.000000+00:00"
 
@@ -349,10 +352,179 @@ class RemoteRunnerTests(unittest.TestCase):
         )
         self.assertNotIn("command", json.dumps(identity))
 
+    def test_appliance_config_publishes_a_digest_bound_deployment_identity(
+        self,
+    ) -> None:
+        document = json.loads(self.config_path.read_text(encoding="utf-8"))
+        document["schema_version"] = 2
+        document["deployment"] = {
+            "accept_host_authority": False,
+            "controller_cpu_millis": 2000,
+            "controller_image_id": CONTROLLER_IMAGE_ID,
+            "controller_memory_bytes": 536870912,
+            "controller_pids_limit": 128,
+            "engine_mode": "rootless",
+            "protocol_version": 1,
+            "state_identity": "7" * 64,
+        }
+        self.config_path.write_text(json.dumps(document), encoding="utf-8")
+        os.chmod(self.config_path, 0o600)
+
+        config = load_remote_config(self.config_path)
+        identity = config.identity()
+
+        self.assertEqual(identity["schema_version"], 2)
+        deployment = identity["deployment"]
+        self.assertEqual(
+            deployment,
+            {
+                "configuration_sha256": hashlib.sha256(
+                    canonical_json(document).encode("utf-8")
+                ).hexdigest(),
+                "controller_cpu_millis": 2000,
+                "controller_image_id": CONTROLLER_IMAGE_ID,
+                "controller_memory_bytes": 536870912,
+                "controller_pids_limit": 128,
+                "deployment_sha256": deployment["deployment_sha256"],
+                "engine_mode": "rootless",
+                "host_authority_accepted": False,
+                "max_candidate_archive_bytes": 67108864,
+                "protocol_version": 1,
+                "state_identity": "7" * 64,
+                "supported_object_formats": ["sha1", "sha256"],
+            },
+        )
+        digest_input = dict(deployment)
+        digest = digest_input.pop("deployment_sha256")
+        self.assertEqual(
+            digest,
+            hashlib.sha256(canonical_json(digest_input).encode("utf-8")).hexdigest(),
+        )
+        serialized = json.dumps(identity)
+        self.assertNotIn(str(self.state), serialized)
+        self.assertNotIn(str(self.config_path), serialized)
+
+    def test_appliance_config_requires_explicit_host_authority_acceptance(
+        self,
+    ) -> None:
+        original = json.loads(self.config_path.read_text(encoding="utf-8"))
+        original["schema_version"] = 2
+        original["deployment"] = {
+            "accept_host_authority": False,
+            "controller_cpu_millis": 2000,
+            "controller_image_id": CONTROLLER_IMAGE_ID,
+            "controller_memory_bytes": 536870912,
+            "controller_pids_limit": 128,
+            "engine_mode": "rootless",
+            "protocol_version": 1,
+            "state_identity": "7" * 64,
+        }
+        cases = (
+            ({"engine_mode": "host_authority"}, "acceptance"),
+            ({"accept_host_authority": True}, "acceptance"),
+            ({"controller_image_id": "magic-glass-box:latest"}, "deployment"),
+            ({"controller_cpu_millis": True}, "CPU"),
+            ({"controller_cpu_millis": 99}, "CPU"),
+            ({"controller_cpu_millis": 64001}, "CPU"),
+            ({"controller_memory_bytes": 67108863}, "memory"),
+            ({"controller_memory_bytes": 68719476737}, "memory"),
+            ({"controller_pids_limit": 15}, "PID"),
+            ({"controller_pids_limit": 4097}, "PID"),
+            ({"protocol_version": 2}, "deployment"),
+            ({"state_identity": "named-volume"}, "deployment"),
+            ({"engine_mode": "unregistered"}, "deployment"),
+            ({"engine_mode": []}, "deployment"),
+            ({"accept_host_authority": 1}, "deployment"),
+        )
+        for changes, message in cases:
+            document = json.loads(json.dumps(original))
+            document["deployment"].update(changes)
+            self.config_path.write_text(json.dumps(document), encoding="utf-8")
+            os.chmod(self.config_path, 0o600)
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(RemoteRunnerError, message),
+            ):
+                load_remote_config(self.config_path)
+
+        for changes in (
+            {
+                "controller_cpu_millis": 100,
+                "controller_memory_bytes": 67108864,
+                "controller_pids_limit": 16,
+            },
+            {
+                "controller_cpu_millis": 64000,
+                "controller_memory_bytes": 68719476736,
+                "controller_pids_limit": 4096,
+            },
+        ):
+            document = json.loads(json.dumps(original))
+            document["deployment"].update(changes)
+            self.config_path.write_text(json.dumps(document), encoding="utf-8")
+            os.chmod(self.config_path, 0o600)
+            with self.subTest(boundary=changes):
+                self.assertIsNotNone(load_remote_config(self.config_path).deployment)
+
+        accepted = json.loads(json.dumps(original))
+        accepted["deployment"].update(
+            {"accept_host_authority": True, "engine_mode": "host_authority"}
+        )
+        self.config_path.write_text(json.dumps(accepted), encoding="utf-8")
+        os.chmod(self.config_path, 0o600)
+        self.assertEqual(
+            load_remote_config(self.config_path).identity()["deployment"][
+                "engine_mode"
+            ],
+            "host_authority",
+        )
+
+    def test_appliance_controller_requires_schema_two_and_stops_on_signal(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(RemoteRunnerError, "appliance configuration"):
+            hold_appliance_controller(self.config)
+
+        document = json.loads(self.config_path.read_text(encoding="utf-8"))
+        document["schema_version"] = 2
+        document["deployment"] = {
+            "accept_host_authority": False,
+            "controller_cpu_millis": 2000,
+            "controller_image_id": CONTROLLER_IMAGE_ID,
+            "controller_memory_bytes": 536870912,
+            "controller_pids_limit": 128,
+            "engine_mode": "rootless",
+            "protocol_version": 1,
+            "state_identity": "7" * 64,
+        }
+        self.config_path.write_text(json.dumps(document), encoding="utf-8")
+        os.chmod(self.config_path, 0o600)
+        config = load_remote_config(self.config_path)
+        handlers: dict[int, object] = {}
+
+        def install(signum: int, handler: object) -> object:
+            previous = handlers.get(signum, signal.SIG_DFL)
+            handlers[signum] = handler
+            return previous
+
+        def pause() -> None:
+            handler = handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+        with (
+            patch("magic_glass_box.remote_runner.signal.signal", side_effect=install),
+            patch("magic_glass_box.remote_runner.signal.pause", side_effect=pause),
+        ):
+            hold_appliance_controller(config)
+
+        self.assertIs(handlers[signal.SIGTERM], signal.SIG_DFL)
+        self.assertIs(handlers[signal.SIGINT], signal.SIG_DFL)
+
     def test_config_rejects_unbounded_authority_and_recipe_values(self) -> None:
         original = json.loads(self.config_path.read_text(encoding="utf-8"))
         cases: tuple[tuple[dict[str, object], str], ...] = (
-            ({"schema_version": 2}, "version"),
+            ({"schema_version": 3}, "version"),
             ({"repositories": []}, "configuration"),
             ({"repositories": ["acme/widgets", "acme/widgets"]}, "unique"),
             ({"repositories": ["acme/widgets?admin=true"]}, "mapping"),
@@ -1073,6 +1245,13 @@ class RemoteRunnerTests(unittest.TestCase):
                 "execution_id": EXECUTION_ID,
             },
         )
+        controller = parser.parse_args(
+            ["controller", "--config", str(self.config_path)]
+        )
+        self.assertEqual(
+            vars(controller),
+            {"command": "controller", "config": self.config_path},
+        )
 
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -1119,6 +1298,14 @@ class RemoteRunnerTests(unittest.TestCase):
             },
         )
         watched.assert_called_once_with(EXECUTION_ID)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = remote_runner_main(
+                ["controller", "--config", str(self.config_path)]
+            )
+        self.assertEqual(result, 2)
+        self.assertIn("appliance configuration", stderr.getvalue())
 
 
 class CandidateArchiveBoundaryTests(unittest.TestCase):
