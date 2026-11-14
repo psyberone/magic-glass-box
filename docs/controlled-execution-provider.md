@@ -155,6 +155,22 @@ forced-SSH and full remote proof in
 `docs/containerized-runner-appliance.md` pass, the host-installed deployment
 above remains the accepted remote implementation.
 
+The forced-SSH boundary itself has a separate explicitly confirmed proof:
+
+```console
+make live-remote-appliance-ssh \
+  M19B_SSH_PROOF_ARGS="--administrative-host forge \
+    --proof-id forge-YYYYMMDD-a \
+    --proof-root /absolute/private/new-proof-root \
+    --confirmation I_UNDERSTAND_THIS_MODIFIES_FORGE_SSH"
+```
+
+It temporarily installs one restricted expiring key, proves caller text is
+ignored and stopped/missing/same-name-substituted controllers fail closed, then
+removes the key, backup, controller, volumes, and ephemeral private key. It
+retains the pinned remote image. Passing this boundary proof does not replace
+the still-required full appliance job/recovery/isolation matrix.
+
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret
 credential identity:

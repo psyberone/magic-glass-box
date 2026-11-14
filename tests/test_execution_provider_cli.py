@@ -31,6 +31,7 @@ from magic_glass_box.execution_provider_cli import (
     load_config,
     load_spec,
     main,
+    quote_ssh_config_path,
     serve_unix,
     validate_spec_config,
 )
@@ -418,9 +419,9 @@ class ExecutionProviderCLITests(unittest.TestCase):
                 "-o",
                 "ServerAliveCountMax=2",
                 "-o",
-                f"UserKnownHostsFile={self.known_hosts}",
+                f'UserKnownHostsFile="{self.known_hosts}"',
                 "-o",
-                f"GlobalKnownHostsFile={os.devnull}",
+                f'GlobalKnownHostsFile="{os.devnull}"',
                 "-i",
                 str(self.identity_file),
                 "-p",
@@ -455,6 +456,33 @@ class ExecutionProviderCLITests(unittest.TestCase):
                 "PATH": os.defpath,
             },
         )
+
+    def test_ssh_config_path_quote_preserves_spaces_and_rejects_tokens(self) -> None:
+        self.assertEqual(
+            quote_ssh_config_path(Path("/private/path with spaces/known_hosts")),
+            '"/private/path with spaces/known_hosts"',
+        )
+        self.assertEqual(
+            quote_ssh_config_path(Path("/" + "a" * 4095)),
+            '"/' + "a" * 4095 + '"',
+        )
+        for unsafe in (
+            '/private/known"hosts',
+            "/private/known\\hosts",
+            "/tmp/%h",  # noqa: S108 - inert OpenSSH token regression
+            "/private/$HOME/known_hosts",
+            "/" + "a" * 4096,
+            "/private/known\x00hosts",
+            "/private/known\rhosts",
+            "/private/known\nhosts",
+        ):
+            with (
+                self.subTest(path=unsafe),
+                self.assertRaisesRegex(ExecutionProviderCLIError, "path"),
+            ):
+                quote_ssh_config_path(Path(unsafe))
+        with self.assertRaisesRegex(ExecutionProviderCLIError, "path"):
+            quote_ssh_config_path("/private/known_hosts")  # type: ignore[arg-type]
 
     def test_parser_keeps_configuration_and_transport_inputs_explicit(self) -> None:
         parser = build_parser()

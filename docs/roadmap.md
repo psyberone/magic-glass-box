@@ -3402,7 +3402,7 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A is complete and M19B checkpoint 2 is implemented**
+**Status: active; M19A is complete and M19B checkpoint 3 is implemented**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3542,6 +3542,34 @@ of the dedicated forced key, proof that caller command text is ignored,
 fail-closed remote substitution/stoppage, remote restart/reconciliation, the
 full M15 operation matrix, job isolation, and preferred rootless-engine proof
 remain.
+
+Checkpoint 3 is implemented and passed live on `forge`. A repeatable,
+explicitly confirmed proof loads or verifies the exact pinned image, provisions
+only proof-prefixed controller state, and installs a temporary restricted,
+one-hour-expiring Ed25519 authorization pinned to the checkpoint-2 controller
+ID and entrypoint. The dedicated client discards ambient SSH configuration,
+uses an authenticated host key obtained over the trusted administrative
+channel, and disables passwords, TTY, forwarding, local commands, and extra
+identities. Cleanup authority is claimed before every uncertain remote effect.
+
+The accepted `forge-20261113-d` run ignored caller host-command text, succeeded
+through the fixed runner protocol, rejected stopped and missing IDs, rejected a
+running same-name replacement, and restored access after restart. It used no
+host MGB install and labelled the ordinary rootful engine `host_authority`.
+Post-proof inspection found no key marker, recovery backup, controller,
+volume, or ephemeral private key; the exact image and mode-`0600` report were
+retained. The run also exposed and fixed the M15 carrier's handling of
+known-hosts paths containing spaces: OpenSSH-config path values are now
+explicitly quoted and token/control characters fail closed.
+
+The checkpoint's serial gate passes 1,850 tests at 86% aggregate branch-aware
+coverage. A focused mutation campaign for the shared OpenSSH quoting boundary
+killed 21 of 26 mutants (80.77%); all survivors changed diagnostic text only.
+
+Checkpoint 4 remains: execute the complete M15 job and recovery matrix through
+the appliance, prove durable restart reconciliation without duplication and
+job-to-job isolation, repeat credential/host-mount containment checks, and
+exercise the preferred rootless engine before claiming the M19B exit.
 
 - Pin the forced command to `docker exec -i` against one exact controller
   container ID and one fixed runner entrypoint. Ignore caller command text,

@@ -258,6 +258,20 @@ def _private_path(value: object, *, field_name: str) -> Path:
     return path
 
 
+def quote_ssh_config_path(path: Path) -> str:
+    """Quote one literal absolute path for OpenSSH's ``-o`` config parser."""
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise ExecutionProviderCLIError("SSH configuration path is invalid")
+    value = str(path)
+    if (
+        len(value.encode("utf-8")) > 4096
+        or any(mark in value for mark in ('"', "\\", "%", "$"))
+        or any(not character.isprintable() for character in value)
+    ):
+        raise ExecutionProviderCLIError("SSH configuration path is invalid")
+    return f'"{value}"'
+
+
 def load_config(path: Path) -> SSHRunnerConfig:
     raw = _read_file(
         path,
@@ -680,9 +694,9 @@ class SSHExecutionBackend:
             "-o",
             "ServerAliveCountMax=2",
             "-o",
-            f"UserKnownHostsFile={config.known_hosts_file}",
+            f"UserKnownHostsFile={quote_ssh_config_path(config.known_hosts_file)}",
             "-o",
-            f"GlobalKnownHostsFile={os.devnull}",
+            f"GlobalKnownHostsFile={quote_ssh_config_path(Path(os.devnull))}",
             "-i",
             str(config.identity_file),
             "-p",

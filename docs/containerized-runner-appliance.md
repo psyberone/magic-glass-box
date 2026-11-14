@@ -1,8 +1,8 @@
 # Containerized remote runner appliance
 
-**Status: active Milestone 19B. Checkpoint 2 binds a live controller, Docker
-engine, deployment identity, and literal forced command; forced-SSH deployment
-and the complete remote acceptance proof remain.**
+**Status: active Milestone 19B. Checkpoint 3 proves the dedicated forced-SSH
+boundary against `forge`; full remote job/recovery/isolation acceptance and a
+preferred rootless deployment remain.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -218,9 +218,63 @@ and its CLI is at 97%. A survivor-driven focused mutation campaign killed 931
 of 1,027 mutants (90.65%); the remaining mutations are diagnostic text changes
 or behaviorally equivalent validation/UTF-8 forms.
 
-This checkpoint still does not install or exercise an OpenSSH forced key. It
-does not prove that caller command text is ignored over SSH, remote
+At checkpoint 2, the implementation did not yet install or exercise an OpenSSH
+forced key. It does not prove that caller command text is ignored over SSH, remote
 missing/stopped/substituted behavior, rootless-engine deployment, restart and
 reconciliation on the remote host, the full M15 operation matrix, or
 job-to-job isolation. Those remain explicit milestone work; the host-installed
 M15 runner remains the accepted remote deployment meanwhile.
+
+## Implemented checkpoint 3
+
+The third checkpoint adds a repeatable, explicitly confirmed live proof in
+`scripts/check_live_remote_appliance_ssh.py`. The operator-owned administrative
+connection is used only to load the exact image, create proof-prefixed private
+volumes/controller state, and install one temporary authorization. The actual
+MGB path uses a fresh Ed25519 key, an authenticated host key read through that
+trusted channel, `-F /dev/null`, strict host checking, disabled forwarding and
+TTY, and an `authorized_keys` entry containing `restrict`, a one-hour expiry,
+and the literal controller-ID command emitted by checkpoint 2.
+
+The proof claims cleanup ownership before each remote create or key-install
+effect, preflights every exact name and authorization marker, and retains a
+recovery backup until key removal succeeds. A lost success response therefore
+cannot silently strand authority. It refuses a root remote account, a
+different image already occupying the configured tag, pre-existing proof
+containers/volumes, and stale key or backup markers.
+
+The accepted `forge-20261113-d` run proved all of the following against image
+`sha256:facc793554142f025637c6c0fa21c7a08eec7cb5935132afb1bd092410487313`:
+
+- caller text requesting a host `touch` was ignored while the bounded runner
+  probe succeeded through the forced controller entrypoint;
+- stopped and missing controller IDs failed closed;
+- after removal, a running same-name replacement with a different ID also
+  failed closed;
+- restarting the original controller restored the same bounded protocol
+  access;
+- the host had no MGB runner installed, and the accepted rootful engine was
+  reported as explicit `host_authority`; and
+- the expiring key line, recovery backup, controller, volumes, and ephemeral
+  private key were absent after completion. Only the exact runner image and a
+  mode-`0600` local report were retained.
+
+This live run also found and remediated a shared M15 carrier bug: an OpenSSH
+`-o UserKnownHostsFile=...` value is reparsed as SSH-config text, so paths with
+spaces must be explicitly quoted. MGB now quotes literal absolute paths and
+rejects quote, backslash, token-expansion, environment-expansion, control, and
+newline characters rather than letting OpenSSH reinterpret them.
+
+The path-quoting regression's focused mutation campaign killed 21 of 26
+mutants (80.77%). Every survivor changed diagnostic capitalization or text;
+all mutations affecting validation or emitted OpenSSH configuration were
+killed.
+
+The checkpoint's serial gate passes 1,850 tests at 86% aggregate branch-aware
+coverage.
+
+Checkpoint 3 does not yet run a real submit/inspect/cancel/collect job through
+the appliance. Durable restart reconciliation without duplication, the full
+M15 exact-candidate/lost-response/cancellation/timeout/evidence matrix,
+job-to-job contamination proof, worker-visible containment, and a preferred
+rootless-engine deployment remain checkpoint 4 and milestone-exit work.

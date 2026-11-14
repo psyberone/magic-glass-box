@@ -3,7 +3,7 @@ UV ?= uv
 MUTMUT ?= "$(PYTHON)" scripts/run_mutmut.py
 MUTMUT_RUN_ARGS ?= --max-children 4
 
-.PHONY: test lint coverage mutation mutation-clean quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor live-worker-storage live-remote-appliance
+.PHONY: test lint coverage mutation mutation-clean quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor live-worker-storage live-remote-appliance live-remote-appliance-ssh
 .PHONY: require-git
 
 require-git:
@@ -66,3 +66,6 @@ live-worker-storage:
 
 live-remote-appliance:
 	PYTHONPATH=src "$(PYTHON)" scripts/check_remote_runner_appliance.py
+
+live-remote-appliance-ssh:
+	PYTHONPATH=src "$(PYTHON)" scripts/check_live_remote_appliance_ssh.py $(M19B_SSH_PROOF_ARGS)

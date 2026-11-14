@@ -735,6 +735,21 @@ host-installed runner remains the accepted remote deployment until that proof
 passes. See
 [docs/containerized-runner-appliance.md](docs/containerized-runner-appliance.md).
 
+The explicitly authorized forced-SSH checkpoint can be repeated against an
+operator-owned administrative alias:
+
+```console
+make live-remote-appliance-ssh \
+  M19B_SSH_PROOF_ARGS="--administrative-host forge \
+    --proof-id forge-YYYYMMDD-a \
+    --proof-root /absolute/private/new-proof-root \
+    --confirmation I_UNDERSTAND_THIS_MODIFIES_FORGE_SSH"
+```
+
+It uses a temporary restricted and expiring key, cleans every ephemeral remote
+object, and retains the exact image. The complete remote job/recovery/isolation
+matrix is still required before the appliance replaces the M15 deployment.
+
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected
 GitHub account, and an explicit acknowledgment; it leaves a merged pull request
