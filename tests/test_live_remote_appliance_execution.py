@@ -93,6 +93,12 @@ class M19BApplianceExecutionProofTests(unittest.TestCase):
         self.assertEqual(document["recipes"]["m15-proof"]["command"], ["prove"])
         self.assertEqual(document["recipes"]["cancel-proof"]["command"], ["cancel"])
         self.assertEqual(document["recipes"]["timeout-proof"]["timeout_seconds"], 10)
+        self.assertTrue(
+            all(
+                recipe["max_artifact_bytes"] == 4 * 1024 * 1024
+                for recipe in document["recipes"].values()
+            )
+        )
         self.assertEqual(
             document["recipes"]["isolation-seed"]["command"],
             ["isolation-seed", token],
