@@ -31,6 +31,7 @@ class M19BApplianceExecutionProofTests(unittest.TestCase):
         execution_id = "rex_" + "1" * 32
         document = [
             {
+                "baseline_present": True,
                 "documents": {
                     "runtime.json": {
                         "container_name": "mgb-" + "1" * 32,
@@ -45,6 +46,7 @@ class M19BApplianceExecutionProofTests(unittest.TestCase):
                     "workspace",
                 ],
                 "execution_id": execution_id,
+                "workspace_entry_count": 399,
             }
         ]
 

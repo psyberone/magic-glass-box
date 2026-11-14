@@ -382,17 +382,25 @@ def validate_failure_inventory(value: object) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     for raw in value:
         if not isinstance(raw, Mapping) or set(raw) != {
+            "baseline_present",
             "documents",
             "entries",
             "execution_id",
+            "workspace_entry_count",
         }:
             raise ProofError("proof failure inventory is invalid")
+        baseline_present = raw["baseline_present"]
         execution_id = raw["execution_id"]
         entries = raw["entries"]
         documents = raw["documents"]
+        workspace_entry_count = raw["workspace_entry_count"]
         if (
-            not isinstance(execution_id, str)
+            not isinstance(baseline_present, bool)
+            or not isinstance(execution_id, str)
             or EXECUTION_ID_RE.fullmatch(execution_id) is None
+            or isinstance(workspace_entry_count, bool)
+            or not isinstance(workspace_entry_count, int)
+            or not 0 <= workspace_entry_count <= 100_000
             or not isinstance(entries, list)
             or len(entries) > 32
             or entries != sorted(set(entries))
@@ -408,11 +416,13 @@ def validate_failure_inventory(value: object) -> list[dict[str, object]]:
             raise ProofError("proof failure inventory is invalid")
         result.append(
             {
+                "baseline_present": baseline_present,
                 "documents": {
                     name: dict(document) for name, document in documents.items()
                 },
                 "entries": list(entries),
                 "execution_id": execution_id,
+                "workspace_entry_count": workspace_entry_count,
             }
         )
     if [item["execution_id"] for item in result] != sorted(
@@ -434,6 +444,15 @@ for execution_id in sorted(os.listdir(root)) if os.path.isdir(root) else ():
         continue
     directory = os.path.join(root, execution_id)
     entries = sorted(os.listdir(directory))
+    baseline = os.path.join(
+        "/state/evidence/.staging", "att_" + execution_id.removeprefix("rex_") + ".json"
+    )
+    workspace_entry_count = 0
+    workspace = os.path.join(directory, "workspace")
+    for _current, directories, files in os.walk(workspace):
+        workspace_entry_count += len(directories) + len(files)
+        if workspace_entry_count > 100000:
+            break
     documents = {}
     for name in allowed:
         path = os.path.join(directory, name)
@@ -446,7 +465,13 @@ for execution_id in sorted(os.listdir(root)) if os.path.isdir(root) else ():
         except (OSError, ValueError):
             pass
     items.append(
-        {"documents": documents, "entries": entries, "execution_id": execution_id}
+        {
+            "baseline_present": os.path.isfile(baseline),
+            "documents": documents,
+            "entries": entries,
+            "execution_id": execution_id,
+            "workspace_entry_count": workspace_entry_count,
+        }
     )
 print(json.dumps(items, sort_keys=True, separators=(",", ":")))
 """
