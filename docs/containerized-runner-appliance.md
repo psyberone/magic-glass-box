@@ -1,9 +1,8 @@
 # Containerized remote runner appliance
 
-**Status: active Milestone 19B. Checkpoint 4 is accepted in explicit
-`host_authority` mode against `forge`; the preferred-rootless host is
-provisioned and its live-discovered socket-group correction is gate-complete.
-A clean-commit acceptance rerun remains.**
+**Status: Milestone 19B complete. The compatibility matrix is accepted in
+explicit `host_authority` mode, and `forge-20261120-rootless-c` accepts the
+preferred-rootless deployment against exact source commit `30b1552`.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -171,9 +170,9 @@ admission proof:
 - credentials and private host/container paths remain absent from core state,
   worker-visible material, and normalized evidence.
 
-Checkpoint 4 now establishes that proof for explicit `host_authority` mode.
-It does not establish the preferred rootless-engine boundary; M19B and the
-overall M19 exit remain open until that separate proof passes.
+Checkpoint 4 established that proof for explicit `host_authority` mode. The
+accepted `forge-20261120-rootless-c` run now establishes the preferred
+rootless-engine boundary with the same five-job matrix, so M19B is complete.
 
 ## Implemented checkpoint 1
 
@@ -402,5 +401,19 @@ bounded probe described above. Attempt `forge-20261120-rootless-b` crossed the
 corrected socket boundary and stopped at the existing clean-repository guard
 because the correction was not yet committed. Both attempts removed their
 controller, config volume, state directory, forced key, and job objects. The
-milestone remains open until the clean exact commit passes the complete
-five-job matrix and cleanup.
+milestone therefore remained open until a clean exact commit could pass the
+complete five-job matrix and cleanup.
+
+The clean exact-commit run `forge-20261120-rootless-c` passed against source
+commit `30b1552b4cd81fb8446a38fe4861f40fbf50f2ac`. It pinned controller image
+`sha256:b6cae518b378ebccf3358e611cf01037462935a812673749b998857af3d54ac6`
+and workload image
+`sha256:a135f33ba0b5d058eab84a2a32ed29239313e65d02c14fb27905f96300f4d851`.
+Five distinct job containers passed uncertain-submit reconciliation after a
+real controller restart, cancellation, watchdog timeout with exit 124,
+two-job isolation, evidence validation, and credential/host-mount containment.
+The retained report is mode `0600` and records `status=passed` and
+`cleanup=passed`. Independent post-run inspection found no proof controller,
+job container, config volume, state directory, forced key, backup, or local
+ephemeral private key. Only the two exact remote images and the intentionally
+persistent dedicated rootless service remain.

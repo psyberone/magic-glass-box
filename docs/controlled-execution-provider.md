@@ -144,16 +144,16 @@ magic-glass-box-remote-runner inspect \
   --config /srv/magic-glass-box/remote-runner.json
 ```
 
-Milestone 19B also provides an in-progress appliance deployment. Its schema-2
+Milestone 19B also provides the completed appliance deployment. Its schema-2
 example is `examples/remote-runner-appliance-config.json`, and
 `docker/remote-runner-appliance.Dockerfile` builds the pinned controller image.
 `magic-glass-box-remote-appliance inspect --container-id <exact-id>` binds the
 live controller, engine, deployment identity, and literal forced command using
 only fixed bounded Docker reads. `make live-remote-appliance` proves those
 local image/identity checks in explicit host-authority mode. The forced-SSH and
-full remote proof in `docs/containerized-runner-appliance.md` now pass in
-explicit `host_authority` compatibility mode; preferred rootless deployment
-remains the M19B exit work.
+full remote proof in `docs/containerized-runner-appliance.md` pass in both
+explicit `host_authority` compatibility mode and the preferred dedicated
+rootless mode.
 
 The forced-SSH boundary itself has a separate explicitly confirmed proof:
 
@@ -178,12 +178,12 @@ restarts the controller between a lost submit response and reconciliation,
 then exercises cancellation, watchdog timeout, two-job isolation, evidence,
 and host-side mount/credential inspection. The accepted
 `forge-20261113-j` invocation passed all five jobs in explicit
-`host_authority` mode and completed exact cleanup. A preferred-rootless proof
-still remains before M19B exit. Its provisioned path requires a separate
-credential-free `mgb-runner` account with one primary group and no sudo, pins
-the literal `rootless` Docker context and exact per-user socket, discovers that
-socket's single group inside the engine namespace, and reruns the same five-job
-matrix rather than accepting a reduced smoke proof.
+`host_authority` mode and completed exact cleanup. The accepted
+`forge-20261120-rootless-c` invocation then passed the same matrix through the
+separate credential-free `mgb-runner` account with one primary group and no
+sudo. It pinned the literal `rootless` Docker context and exact per-user
+socket, discovered that socket's single group inside the engine namespace,
+reconciled through a real controller restart, and completed exact cleanup.
 
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret

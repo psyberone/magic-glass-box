@@ -764,10 +764,11 @@ make live-remote-appliance-execution \
 The accepted `forge-20261113-j` proof passed five exact job containers,
 controller-restart reconciliation without duplication, cancellation, unpolled
 timeout, isolation, evidence, containment, and exact cleanup in explicit
-`host_authority` mode. Preferred rootless deployment remains the M19B exit
-work.
+`host_authority` mode. The accepted `forge-20261120-rootless-c` proof passed
+the same matrix and exact cleanup through the dedicated rootless engine,
+completing M19B.
 
-The pre-live preferred mode reuses that complete matrix after a dedicated
+The preferred mode reuses that complete matrix after a dedicated
 credential-free `mgb-runner` account and its rootless Docker user service have
 been provisioned:
 

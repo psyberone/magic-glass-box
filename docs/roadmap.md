@@ -3402,10 +3402,8 @@ without guessing from a server version string.
 
 ## Milestone 19: enforced execution substrate
 
-**Status: active; M19A is complete, M19B checkpoint 4 is accepted in explicit
-`host_authority` mode, and the preferred-rootless host is provisioned with a
-gate-complete live-discovered socket-group correction; its clean-commit
-acceptance rerun remains**
+**Status: complete. M19A's quota-backed storage proof and M19B's
+preferred-rootless remote appliance proof are accepted.**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3640,8 +3638,21 @@ both attempts completed exact remote cleanup.
 The correction gate passes 1,865 tests at 86% aggregate branch-aware coverage;
 the deployment-authority module is at 100% statement and branch coverage. A
 clean serial full-module mutation campaign killed 814 of 908 mutants (89.65%)
-with no untested mutants, above the 80% floor. The same matrix must now pass
-from the clean exact commit before M19B or M19 can close.
+with no untested mutants, above the 80% floor. That left the same matrix to
+pass from the clean exact commit before M19B or M19 could close.
+
+`forge-20261120-rootless-c` passed that clean exact-commit boundary against
+source `30b1552b4cd81fb8446a38fe4861f40fbf50f2ac`, controller image
+`sha256:b6cae518b378ebccf3358e611cf01037462935a812673749b998857af3d54ac6`,
+and workload image
+`sha256:a135f33ba0b5d058eab84a2a32ed29239313e65d02c14fb27905f96300f4d851`.
+All five distinct jobs passed: uncertain-submit reconciliation after a real
+controller restart, cancellation, unpolled timeout with exit 124, two-job
+isolation, evidence validation, and containment. The private mode-`0600`
+report records `status=passed` and `cleanup=passed`; independent inspection
+confirmed no proof controller, job container, volume, state directory, forced
+key, backup, or ephemeral private key remained. M19B and the overall M19 exit
+are therefore accepted.
 
 - Pin the forced command to `docker --context <exact-mode> exec -i` against one
   exact controller container ID and one fixed runner entrypoint. Ignore caller
@@ -3676,7 +3687,7 @@ unenforced-storage acknowledgement does not complete M19 either.
 
 ## Milestone 20: work readiness and human-approved plans
 
-**Status: planned workflow-authority slice after M19**
+**Status: next planned workflow-authority slice after completed M19**
 
 Extend the fixed implementation prescription with an explicit pre-build
 boundary. An authorized human or agent may select a work item for consideration,
