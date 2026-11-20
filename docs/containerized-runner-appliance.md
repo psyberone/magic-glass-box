@@ -416,4 +416,5 @@ The retained report is mode `0600` and records `status=passed` and
 `cleanup=passed`. Independent post-run inspection found no proof controller,
 job container, config volume, state directory, forced key, backup, or local
 ephemeral private key. Only the two exact remote images and the intentionally
-persistent dedicated rootless service remain.
+persistent dedicated rootless service remain from the accepted run; the two
+failed-attempt controller images are also retained as diagnostic artifacts.
