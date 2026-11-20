@@ -139,7 +139,7 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             "HostConfig": {
                 "CapAdd": None,
                 "CapDrop": ["ALL"],
-                "GroupAdd": ["0"],
+                "GroupAdd": ["988"],
                 "LogConfig": {"Config": {}, "Type": "none"},
                 "Memory": 536870912,
                 "NanoCpus": 2000000000,
@@ -337,7 +337,7 @@ class RemoteApplianceAuthorityTests(unittest.TestCase):
             ("RestartPolicy", {"MaximumRetryCount": 0, "Name": "no"}),
             ("LogConfig", {"Config": {}, "Type": "json-file"}),
             ("GroupAdd", []),
-            ("GroupAdd", ["1"]),
+            ("GroupAdd", ["-1"]),
             ("GroupAdd", [0]),
             ("GroupAdd", ["0", "1"]),
         )

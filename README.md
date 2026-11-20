@@ -786,7 +786,9 @@ make live-remote-appliance-execution \
 
 The harness fails closed unless the account has one primary group, no sudo,
 an exact per-user rootless context/socket, and a Docker engine reporting
-rootless mode. It never falls back to the rootful `default` context.
+rootless mode. A bounded disposable probe reads the socket group inside that
+engine namespace so the controller receives exactly that group rather than a
+host-group assumption. It never falls back to the rootful `default` context.
 
 The GitHub reference provider has a separate destructive proof. It requires a
 sacrificial repository, a clean clone pinned to its exact base, the expected

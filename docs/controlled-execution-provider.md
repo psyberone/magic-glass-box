@@ -179,10 +179,11 @@ then exercises cancellation, watchdog timeout, two-job isolation, evidence,
 and host-side mount/credential inspection. The accepted
 `forge-20261113-j` invocation passed all five jobs in explicit
 `host_authority` mode and completed exact cleanup. A preferred-rootless proof
-still remains before M19B exit. Its pre-live path now requires a separate
+still remains before M19B exit. Its provisioned path requires a separate
 credential-free `mgb-runner` account with one primary group and no sudo, pins
-the literal `rootless` Docker context and exact per-user socket, and reruns the
-same five-job matrix rather than accepting a reduced smoke proof.
+the literal `rootless` Docker context and exact per-user socket, discovers that
+socket's single group inside the engine namespace, and reruns the same five-job
+matrix rather than accepting a reduced smoke proof.
 
 On the control-plane host, prepare the private carrier config from
 `examples/execution-provider-config.json`, then inspect its non-secret

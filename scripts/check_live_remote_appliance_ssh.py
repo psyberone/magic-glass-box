@@ -223,6 +223,45 @@ def assert_rootless_security_options(value: object) -> None:
         raise ProofError("rootless Docker engine is unavailable")
 
 
+def rootless_socket_group(admin: object, *, image: str, socket_source: str) -> int:
+    if (
+        IMAGE_REFERENCE_RE.fullmatch(image) is None
+        or re.fullmatch(r"/run/user/[1-9][0-9]*/docker[.]sock", socket_source) is None
+    ):
+        raise ProofError("rootless Docker socket group is invalid")
+    result = admin.run(
+        [
+            REMOTE_DOCKER,
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "16",
+            "--memory",
+            "67108864",
+            "--entrypoint",
+            "/usr/bin/stat",
+            "--mount",
+            f"type=bind,src={socket_source},dst=/var/run/docker.sock,readonly",
+            image,
+            "--format=%g",
+            "/var/run/docker.sock",
+        ]
+    )
+    group = _one_line(result, subject="rootless Docker socket group")
+    if re.fullmatch(r"(?:0|[1-9][0-9]*)", group) is None or int(group) > 2**31 - 1:
+        raise ProofError("rootless Docker socket group is invalid")
+    return int(group)
+
+
 def forced_key_entry(
     public_key: str,
     *,

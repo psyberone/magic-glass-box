@@ -1,8 +1,9 @@
 # Containerized remote runner appliance
 
 **Status: active Milestone 19B. Checkpoint 4 is accepted in explicit
-`host_authority` mode against `forge`; the preferred-rootless checkpoint is
-implemented pre-live and still requires host provisioning and acceptance.**
+`host_authority` mode against `forge`; the preferred-rootless host is
+provisioned and its live-discovered socket-group correction is gate-complete.
+A clean-commit acceptance rerun remains.**
 
 The M15 SSH carrier proved the controlled-execution protocol against an
 operator-owned host. Its first deployment installs the MGB runner and its
@@ -90,12 +91,15 @@ host root or the human operator's home and credentials.
 
 The controller and every disposable job run on that same rootless daemon. The
 numeric `65532:65532` identity therefore maps consistently for the private
-state bind. Namespace group `0` grants the controller access only to the
-rootless daemon owner's socket; it is not host group `0`. Inspection requires
-the exact `/run/user/<runner-uid>/docker.sock` source and Docker's rootless
-security marker. Compatibility mode instead requires the exact rootful socket
-and the explicit `default` context. Neither mode silently follows the current
-CLI context.
+state bind. A disposable networkless, read-only, cap-dropped probe reads the
+exact socket's group from inside the rootless engine namespace; the controller
+receives that one numeric supplementary group and no other. On Forge this is
+namespace GID `988`, mapped to host subordinate GID `297595`, not the host's
+rootful-Docker GID `988`. Inspection requires one numeric group, the exact
+`/run/user/<runner-uid>/docker.sock` source, and Docker's rootless security
+marker. Compatibility mode instead requires the exact rootful socket and the
+explicit `default` context. Neither mode silently follows the current CLI
+context.
 
 Rootful Docker may remain an explicitly accepted compatibility mode, labelled
 as host-authority mode in inspection and registration. There is no silent
@@ -360,7 +364,7 @@ killed 5 of 5 mutants (100%), including removal of the private spool directory
 and every generated mutation in `DockerCLI.create`. The broader focused
 deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).
 
-## Preferred-rootless pre-live checkpoint
+## Preferred-rootless live checkpoint
 
 The full checkpoint-4 matrix now has a rootless deployment mode; it is not a
 smaller smoke test. `--engine-mode rootless --runner-account mgb-runner` makes
@@ -374,19 +378,29 @@ account's home and the proof client connects as that account directly.
 
 The controller and job containers remain numeric non-root, cap-dropped,
 networkless, read-only-root processes. The rootless controller receives only
-namespace group `0` for its own engine socket. Deployment inspection rejects a
-rootful socket in rootless mode, a per-user socket in host-authority mode, an
-implicit Docker context, or an engine whose security options omit the rootless
-marker.
+the engine-namespace group observed on its exact socket. Deployment inspection
+rejects zero or multiple groups, malformed group IDs, a rootful socket in
+rootless mode, a per-user socket in host-authority mode, an implicit Docker
+context, or an engine whose security options omit the rootless marker.
 
-The pre-live implementation gate passes 1,864 tests at 86% aggregate
-branch-aware coverage; the deployment-authority module is at 100% statement
-and branch coverage. A serial full-module mutation campaign killed 124 of 139
-mutants (89.21%), above the 80% floor.
+The correction gate passes 1,865 tests at 86% aggregate branch-aware coverage;
+the deployment-authority module is at 100% statement and branch coverage. A
+clean serial full-module mutation campaign killed 814 of 908 mutants (89.65%)
+with no untested mutants, above the 80% floor.
 
-The read-only Forge preflight on 2026-11-13 found the expected setup work: the
-`mgb-runner` account, `uidmap` package, user service, and lingering state are
-all absent. No host state was changed. Provisioning those persistent host
-objects requires a separate explicit operator action; the milestone remains
-open until the complete five-job proof and exact cleanup pass through the
-dedicated rootless account.
+Forge was provisioned on 2026-11-20 with `uidmap`, a locked-password
+`mgb-runner` account, one primary group, a 0700 home, 65,536 subordinate UIDs
+and GIDs, lingering, and an enabled rootless Docker user service. Because the
+host intentionally makes `/usr/bin/docker` executable only by root and the
+rootful `docker` group, an execute-only ACL grants the dedicated account CLI
+execution without granting it that group or access to `/var/run/docker.sock`.
+
+Live attempt `forge-20261120-rootless-a` then exposed the invalid namespace-GID
+`0` assumption before any job was admitted. Its rootless socket is GID `988`
+inside the engine namespace, so the harness now discovers that value with the
+bounded probe described above. Attempt `forge-20261120-rootless-b` crossed the
+corrected socket boundary and stopped at the existing clean-repository guard
+because the correction was not yet committed. Both attempts removed their
+controller, config volume, state directory, forced key, and job objects. The
+milestone remains open until the clean exact commit passes the complete
+five-job matrix and cleanup.

@@ -12,6 +12,7 @@ IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 ROOTLESS_SOCKET_RE = re.compile(r"^/run/user/[1-9][0-9]*/docker[.]sock$")
+GROUP_ID_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 MIN_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_MEMORY_BYTES = 64 * 1024 * 1024 * 1024
 CONTROLLER_ENTRYPOINT = "/usr/local/bin/magic-glass-box-remote-runner"
@@ -310,17 +311,12 @@ def _assert_controller_runtime(
     logging = _mapping(host.get("LogConfig"), subject="controller runtime")
     security = host.get("SecurityOpt")
     extra_groups = host.get("GroupAdd") or []
-    engine_mode = deployment["engine_mode"]
     groups_valid = (
-        engine_mode == "rootless"
-        and extra_groups == ["0"]
-        or (
-            engine_mode == "host_authority"
-            and isinstance(extra_groups, list)
-            and len(extra_groups) == 1
-            and isinstance(extra_groups[0], str)
-            and extra_groups[0].isdigit()
-        )
+        isinstance(extra_groups, list)
+        and len(extra_groups) == 1
+        and isinstance(extra_groups[0], str)
+        and GROUP_ID_RE.fullmatch(extra_groups[0]) is not None
+        and int(extra_groups[0]) <= 2**31 - 1
     )
     if (
         host.get("ReadonlyRootfs") is not True

@@ -120,6 +120,65 @@ class M19BForcedSSHProofTests(unittest.TestCase):
             ):
                 proof.assert_rootless_security_options(invalid_options)
 
+    def test_rootless_socket_group_is_read_inside_the_engine_namespace(self) -> None:
+        proof = load_proof_module()
+
+        class RecordingAdmin:
+            def __init__(self, stdout: bytes) -> None:
+                self.stdout = stdout
+                self.calls: list[list[str]] = []
+
+            def run(self, arguments):
+                self.calls.append(list(arguments))
+                return proof.BoundedCommandResult(0, self.stdout, b"")
+
+        admin = RecordingAdmin(b"988\n")
+        observed = proof.rootless_socket_group(
+            admin,
+            image="magic-glass-box/remote-runner:m19b-rootless",
+            socket_source="/run/user/1003/docker.sock",
+        )
+
+        self.assertEqual(observed, 988)
+        self.assertEqual(
+            admin.calls,
+            [
+                [
+                    "/usr/bin/docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--network",
+                    "none",
+                    "--read-only",
+                    "--cap-drop",
+                    "ALL",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--pids-limit",
+                    "16",
+                    "--memory",
+                    "67108864",
+                    "--entrypoint",
+                    "/usr/bin/stat",
+                    "--mount",
+                    "type=bind,src=/run/user/1003/docker.sock,"
+                    "dst=/var/run/docker.sock,readonly",
+                    "magic-glass-box/remote-runner:m19b-rootless",
+                    "--format=%g",
+                    "/var/run/docker.sock",
+                ]
+            ],
+        )
+        for invalid in (b"-1\n", b"group\n", b"2147483648\n", b"0\nextra\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(proof.ProofError):
+                proof.rootless_socket_group(
+                    RecordingAdmin(invalid),
+                    image="magic-glass-box/remote-runner:m19b-rootless",
+                    socket_source="/run/user/1003/docker.sock",
+                )
+
     def test_remote_admin_can_pin_only_the_rootless_docker_context(self) -> None:
         proof = load_proof_module()
         admin = proof.RemoteAdmin(

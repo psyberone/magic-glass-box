@@ -3403,8 +3403,9 @@ without guessing from a server version string.
 ## Milestone 19: enforced execution substrate
 
 **Status: active; M19A is complete, M19B checkpoint 4 is accepted in explicit
-`host_authority` mode, and the preferred-rootless checkpoint is implemented
-pre-live**
+`host_authority` mode, and the preferred-rootless host is provisioned with a
+gate-complete live-discovered socket-group correction; its clean-commit
+acceptance rerun remains**
 
 Close the accepted execution-substrate debt before adding workflow or product
 surface area. Storage enforcement applies to every local or remote worker;
@@ -3605,12 +3606,12 @@ killed 5 of 5 mutants (100%), including removal of the private spool directory
 and every generated mutation in `DockerCLI.create`. The broader focused
 deployment-authority campaign remains at 785 of 874 killed mutants (89.82%).
 
-The preferred-rootless checkpoint is implemented pre-live. Both engine modes
+The preferred-rootless checkpoint is implemented. Both engine modes
 now pin a literal Docker context, so installing rootless Docker cannot redirect
 a later compatibility invocation through mutable current-context state.
-Rootless inspection requires the exact per-user socket source, namespace group
-`0`, and Docker's rootless security marker; compatibility inspection requires
-the exact rootful socket. The full five-job matrix accepts
+Rootless inspection requires the exact per-user socket source, exactly one
+numeric supplementary group, and Docker's rootless security marker;
+compatibility inspection requires the exact rootful socket. The full five-job matrix accepts
 `--engine-mode rootless --runner-account mgb-runner` and does not abbreviate
 the accepted lost-response/restart, cancellation, unpolled-timeout, evidence,
 isolation, mount, or cleanup checks.
@@ -3624,15 +3625,23 @@ Docker, state, configuration, forced-key, and cleanup operation is thereafter
 executed as that account; the forced client also logs in as it directly. This
 keeps the rootless daemon away from the human operator's sudo and credentials.
 
-The pre-live implementation gate passes 1,864 tests at 86% aggregate
-branch-aware coverage; the deployment-authority module is at 100% statement
-and branch coverage. A serial full-module mutation campaign killed 124 of 139
-mutants (89.21%), above the 80% floor.
+Forge was provisioned on 2026-11-20 with `uidmap`, a locked-password
+single-group `mgb-runner` account, subordinate ID ranges, lingering, and an
+enabled rootless Docker user service. An execute-only ACL on the host-hardened
+Docker CLI avoids adding the account to the rootful `docker` group; the
+rootful socket remains unreadable. The first live attempt found that dockerd
+made its socket namespace GID `988`, mapped to host subordinate GID `297595`,
+rather than the assumed namespace GID `0`. A disposable networkless,
+read-only, cap-dropped probe now discovers the exact socket group before the
+controller is created. The second attempt crossed that boundary and was
+correctly stopped by the dirty-repository guard while the fix was uncommitted;
+both attempts completed exact remote cleanup.
 
-The read-only Forge preflight found `mgb-runner`, `uidmap`, its user Docker
-service, and lingering absent. No host state was changed. Those persistent
-prerequisites require an explicit provisioning action, after which the same
-matrix must pass live before M19B or M19 can close.
+The correction gate passes 1,865 tests at 86% aggregate branch-aware coverage;
+the deployment-authority module is at 100% statement and branch coverage. A
+clean serial full-module mutation campaign killed 814 of 908 mutants (89.65%)
+with no untested mutants, above the 80% floor. The same matrix must now pass
+from the clean exact commit before M19B or M19 can close.
 
 - Pin the forced command to `docker --context <exact-mode> exec -i` against one
   exact controller container ID and one fixed runner entrypoint. Ignore caller

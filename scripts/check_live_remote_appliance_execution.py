@@ -643,7 +643,11 @@ def run_proof(args: argparse.Namespace) -> dict[str, object]:
         proof_root=proof_root,
     )
     if args.engine_mode == "rootless":
-        socket_group = 0
+        socket_group = boundary.rootless_socket_group(
+            admin,
+            image=args.controller_image,
+            socket_source=socket_source,
+        )
     else:
         socket_group_text = boundary._one_line(
             admin.run(["/usr/bin/stat", "--format=%g", socket_source]),
