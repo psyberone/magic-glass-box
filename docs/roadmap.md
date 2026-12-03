@@ -3280,8 +3280,9 @@ themselves.
 ## Cross-project track: Imitation Krab 0.7.0 consumer integration
 
 **Status: all three consumer checkpoints implemented after bounded IK contract
-review; exact 0.7.0 candidate `6a8212e` passes the cross-version proof;
-production schema-8 selection and IK deployment remain deliberately held**
+review; exact 0.7.0 candidate `6a8212e` is deployed; production schema 8 is
+explicitly selected at contract version 2 and the strict live-consumer proof
+passes; the linked activation evidence is IK-maintainer-approved and closed**
 
 This is a parallel compatibility track, not a new MGB milestone and not a
 reason to compress M19-M24. Imitation Krab owns the transport contract in its
@@ -3321,7 +3322,7 @@ The compatibility matrix is:
 | --- | --- | --- |
 | schema 7 | 0.6.6 | Accept omitted reply metadata; do not send the new field or exact-ID query. |
 | schema 7 compatibility | 0.7.0 before activation | Accept and preserve required nullable metadata; reject any present wrong response link; keep 0.7-only writes disabled. |
-| schema 8 active | 0.7.0 | Require reply metadata on private item/inbox shapes, send the exact request-item link for responses, and permit exact external-ID queries. |
+| schema 8 active | 0.7.0 | Require reply metadata on private item/inbox shapes, omit the creation field for a new item, send the exact non-null request-item link for responses, and permit exact external-ID queries. |
 | schema 8 active | 0.6.x | Refuse the incompatible contract visibly; never downgrade or retry without the field. |
 
 Implementation proceeds RED-first in three checkpoints: tolerant-reader and
@@ -3365,7 +3366,7 @@ exact source commit and published private-item schema, and refuse mismatched
 contracts without fallback. Candidate `6a8212e` has first parent `1291ada` and
 stable parent `9557e79`; GitHub and GitLab publish the same candidate head. Both
 matrix rows pass live ephemeral HTTP proofs. The schema-8 row proves
-required-null request metadata, exact reply round-trip and replay, private-inbox
+required-null private response metadata, exact reply round-trip and replay, private-inbox
 preservation, project-activity non-disclosure, missing/wrong-link rejection,
 and exact/no-match/project/kind claim isolation. No contract mismatch was found,
 and neither the proof nor this checkpoint activates or deploys schema 8. The
@@ -3379,10 +3380,10 @@ versioned event and are projected into the control room. The coordinator CLI
 can select the contract explicitly, create a reply, and query an exact opaque
 external ID. Under schema 7 MGB omits reply metadata, refuses reply creation
 and exact-ID filters locally, and accepts legacy omission while rejecting a
-present contradictory response link. Under schema 8 MGB always writes the
-reply key (explicit null for a new item), requires its presence on private
-item and inbox shapes, sends exact links for replies, and does not downgrade
-or retry. Interaction requests, answer acceptance, and response rereads use
+present contradictory response link. Under schema 8 MGB omits the request key
+for a new item, requires its presence on private item and inbox response shapes,
+sends exact non-null links for replies, and does not downgrade or retry.
+Interaction requests, answer acceptance, and response rereads use
 the same per-instance selection. No registered instance was advanced to
 schema 8 by this implementation work. The serial quality gate passes 1,773
 tests at 87% aggregate branch-aware coverage with clean Ruff format and lint
@@ -3393,12 +3394,98 @@ and killed both semantic survivors on direct replay, for an effective 22/24
 (91.67%). The two remaining mutants only change SQLite keyword and identifier
 casing.
 
+Production activation completed on 2026-11-29 without capability inference or
+fallback. Imitation Krab 0.7.0 was deployed from exact candidate `6a8212e`; the
+live loopback service subsequently advanced to patch release 0.7.1 while
+retaining the same selected wire contract. MGB first retained a consistent
+schema-43 recovery point, migrated the default private control database through
+the supported 43-to-55 path, verified `quick_check` and zero foreign-key
+violations, and retained an independently verified native schema-55 backup. The
+`local-krab` projection then advanced through audit event sequence 2 from
+contract 7 to contract 8 at optimistic contract version 2.
+
+The strict registered-instance proof parsed required reply metadata across the
+private inbox, read the live smoke response with its exact immutable request
+link, and received the required successful empty result for an exact opaque
+external-ID query. MGB then created evidence response
+`itm_68418c3b8f357c2cacb803913b80c113` through the coordinator surface, read
+back its exact link to deployment request
+`itm_54db0f6eaf7a73b826b7673b1524d397`, and submitted that request for IK
+maintainer review. This live operation did not expose a raw Krab client, infer
+the contract from the server version, or retry under schema 7.
+
+IK maintainer events 8835 and 8836 subsequently advanced the deployment
+handoff through `open.approved` to `closed.approved`. The 0.7 consumer track is
+therefore closed; its retained recovery points and immutable Krab/MGB audit
+records remain the evidence rather than being rewritten after approval.
+
 **Exit proof:** the MGB and IK developers accept one affected-surface list,
 compatibility matrix, and decision log; the schema-7 path still passes; IK's
 published schema-8 fixtures pass without consumer reinterpretation; both live
 server versions demonstrate their declared row of the matrix; schema-8
 activation is explicit and auditable; and MGB selects the pinned contract
 without guessing from a server version string.
+
+## Cross-project track: Imitation Krab 0.8.3 consumer compatibility
+
+**Status: complete. Contract 9 is implemented and proved against exact stable
+tag `v0.8.3`, with the serial quality and focused mutation gates closed.**
+
+The earlier preview is now grounded in stable Krab tag `v0.8.3`, exact commit
+`19eae8ba451e42a898d9ececbe1c1826390989a8`, its published schemas, and a clean
+detached-source live proof. Stable 0.8.3 serves database schema 10. MGB records
+contract 9 as the explicit minimum wire surface it consumes; the selection is
+not inferred from either the release string or database schema.
+
+MGB accepts and preserves the descriptive `held` status in typed issue and
+pull-request queues and permits the exact `status=held` filter. Only
+`available` is unassigned; a held claim retains its assignee. MGB adds no hold
+owner, reason, dependency, deadline, scheduling rule, or automatic transition.
+
+Contract 9 adds typed, idempotent `claim-submit` and `claim-review` operations.
+The client validates the exact updated claim, optimistic version, server-owned
+review round, receipt notification, claim link, creator/recipient route,
+notification sequence, nullable reply response field, and echoed untrusted
+body as one correlated result. The coordinator surface checks the notification
+creator against the authenticated Krab identity. Contract 7 or 8 refuses these
+operations locally; there is no fallback to the legacy status-only transition.
+
+Krab 0.8.1's optional ordinary-inbox `capacity_warnings` are accepted as
+bounded typed metadata, including exact route identity, count, remaining
+capacity, and truncation. MGB does not yet expose the separate `inbox-open`
+projection, and it does not treat capacity metadata as workflow authority. The
+0.8.3 named-container host allowlist is also deliberately outside this
+checkpoint: MGB's control-plane client remains loopback-only until a separate
+dual-opt-in network-trust slice is justified.
+
+The exact-tag live matrix uncovered and corrected an older MGB contract error.
+MGB had conflated a required nullable *response* field with the item-creation
+request and sent explicit null for a new item. Krab's published 0.7-and-later
+contract permits the creation field only as a non-null exact reply target; a
+new item omits it. The earlier schema-8 harness also created its temporary MGB
+instance at the default contract 7, so it failed to exercise that producer
+path. The harness now selects the declared temporary contract, omits null on
+creation, still requires null in the private response, and reruns schema 7, 8,
+and stable database-schema-10 rows without touching a registered instance.
+
+The stable row drives a real producer submission, exact idempotency replay,
+reviewer changes request, producer resubmission at review round two, and final
+reviewer approval to `done`. All submission and verdict prose remains transient
+and credential resolution remains outside worker sandboxes.
+
+The final serial quality gate passes 1,878 tests at 86% aggregate
+statement-plus-branch coverage with clean Ruff formatting and lint. The
+isolated, single-process focused mutation campaign selected 774 mutants across
+the bounded warning parser, inbox integration, atomic submit/review and result
+correlation, and the corrected item-creation producer. It killed 655/774
+(84.63%) without excluding any survivor from the reported score. The atomic
+submit/review subset killed 310/348 (89.08%). Survivor-driven RED-first tests
+pin the meaningful 0.8.3 boundaries found by the first pass: warning count and
+full-capacity bounds, duplicate routes, action and optimistic-version
+validation before transport, event-sequence lower bounds, independent receipt
+status/version checks, and required-null reply binding. The checkpoint is
+therefore closed with unit, migration, CLI, service-gating, cross-version,
+exact-tag live, coverage, and mutation evidence.
 
 ## Milestone 19: enforced execution substrate
 

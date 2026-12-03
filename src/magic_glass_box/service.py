@@ -98,6 +98,7 @@ from .krab import (
     SessionCloseReceipt,
     SessionItem,
     WorkClaimPage,
+    WorkClaimReviewResult,
 )
 from .provider import (
     ProviderAmbiguousError,
@@ -3198,9 +3199,6 @@ class ControlPlane:
         }
         if route["krab_claim_id"] is not None:
             request["claim_id"] = route["krab_claim_id"]
-        if instance["schema_contract"] == 8:
-            request["in_reply_to_item_id"] = None
-            request["include_reply_binding"] = True
         item = client.create_session_item(
             route["project_key"], route["krab_session_id"], **request
         )
@@ -3216,7 +3214,7 @@ class ControlPlane:
         self._verify_interaction_reply_binding(
             item,
             expected_item_id=None,
-            require_presence=instance["schema_contract"] == 8,
+            require_presence=instance["schema_contract"] >= 8,
         )
         expected_claim_id = route["krab_claim_id"]
         actual_claim_id = (
@@ -3325,7 +3323,7 @@ class ControlPlane:
             item_id=interaction["request_item_id"],
             created=False,
         )
-        require_reply_binding = instance["schema_contract"] == 8
+        require_reply_binding = instance["schema_contract"] >= 8
         self._verify_interaction_reply_binding(
             request_item,
             expected_item_id=None,
@@ -3406,7 +3404,7 @@ class ControlPlane:
         self._verify_interaction_reply_binding(
             item,
             expected_item_id=interaction["request_item_id"],
-            require_presence=instance["schema_contract"] == 8,
+            require_presence=instance["schema_contract"] >= 8,
         )
         return AcceptedInteractionResponse(
             interaction_id=interaction["id"],
@@ -3501,7 +3499,7 @@ class ControlPlane:
             limit=limit,
             wait=wait,
         )
-        if instance["schema_contract"] == 8:
+        if instance["schema_contract"] >= 8:
             for event in page.events:
                 self._require_private_reply_binding(event)
         return page
@@ -3549,9 +3547,8 @@ class ControlPlane:
             "claim_id": claim_id,
             "completion_policy": completion_policy,
         }
-        if schema_contract == 8:
+        if schema_contract >= 8:
             request["in_reply_to_item_id"] = in_reply_to_item_id
-            request["include_reply_binding"] = True
         item = client.create_session_item(
             project_key,
             session_id,
@@ -3560,7 +3557,7 @@ class ControlPlane:
         self._verify_interaction_reply_binding(
             item,
             expected_item_id=in_reply_to_item_id,
-            require_presence=schema_contract == 8,
+            require_presence=schema_contract >= 8,
         )
         return item
 
@@ -3588,6 +3585,70 @@ class ControlPlane:
             external_id=external_id,
         )
 
+    def submit_krab_work_claim(
+        self,
+        *,
+        instance_name: str,
+        krab_handle: str,
+        project_key: str,
+        claim_id: str,
+        kind: str,
+        session_id: str,
+        recipient_handle: str,
+        expected_version: int,
+        body: str,
+        idempotency_key: str,
+    ) -> WorkClaimReviewResult:
+        instance, actor, client = self._authenticated_client(instance_name, krab_handle)
+        if instance["schema_contract"] < 9:
+            raise ConflictError(
+                "Krab schema contract 9 is required for atomic claim submission"
+            )
+        result = client.submit_work_claim(
+            project_key,
+            claim_id,
+            kind=kind,
+            session_id=session_id,
+            recipient_handle=recipient_handle,
+            expected_version=expected_version,
+            body=body,
+            idempotency_key=idempotency_key,
+        )
+        self._verify_atomic_claim_actor(result, actor["krab_user_id"])
+        return result
+
+    def review_krab_work_claim(
+        self,
+        *,
+        instance_name: str,
+        krab_handle: str,
+        project_key: str,
+        claim_id: str,
+        kind: str,
+        session_id: str,
+        action: str,
+        expected_version: int,
+        body: str,
+        idempotency_key: str,
+    ) -> WorkClaimReviewResult:
+        instance, actor, client = self._authenticated_client(instance_name, krab_handle)
+        if instance["schema_contract"] < 9:
+            raise ConflictError(
+                "Krab schema contract 9 is required for atomic claim review"
+            )
+        result = client.review_work_claim(
+            project_key,
+            claim_id,
+            kind=kind,
+            session_id=session_id,
+            action=action,
+            expected_version=expected_version,
+            body=body,
+            idempotency_key=idempotency_key,
+        )
+        self._verify_atomic_claim_actor(result, actor["krab_user_id"])
+        return result
+
     def get_krab_item(
         self,
         *,
@@ -3599,7 +3660,7 @@ class ControlPlane:
     ) -> SessionItem:
         instance, _, client = self._authenticated_client(instance_name, krab_handle)
         item = client.get_session_item(project_key, session_id, item_id)
-        if instance["schema_contract"] == 8:
+        if instance["schema_contract"] >= 8:
             self._require_private_reply_binding(item)
         return item
 
@@ -3626,7 +3687,7 @@ class ControlPlane:
             note=note,
             idempotency_key=idempotency_key,
         )
-        if instance["schema_contract"] == 8:
+        if instance["schema_contract"] >= 8:
             self._require_private_reply_binding(item)
         return item
 
@@ -3656,6 +3717,15 @@ class ControlPlane:
     def _require_private_reply_binding(item: Any) -> None:
         if not item.reply_binding_present:
             raise KrabError("private Krab response is missing required reply binding")
+
+    @classmethod
+    def _verify_atomic_claim_actor(
+        cls, result: WorkClaimReviewResult, actor_user_id: str
+    ) -> None:
+        notification = result.notification
+        if notification.creator.user_id != actor_user_id:
+            raise KrabError("atomic claim notification has an unexpected creator")
+        cls._require_private_reply_binding(notification)
 
     @staticmethod
     def _verify_interaction_item(

@@ -9,9 +9,11 @@ from typing import Any
 
 from magic_glass_box import __version__
 from magic_glass_box.krab import (
+    MAX_BODY_BYTES,
     ActivityEvent,
     ActivityPage,
     InboxAck,
+    InboxCapacityWarning,
     InboxEvent,
     InboxPage,
     KrabClient,
@@ -28,6 +30,7 @@ from magic_glass_box.krab import (
     WorkClaim,
     WorkClaimPage,
     WorkClaimRef,
+    WorkClaimReviewResult,
     validate_base_url,
 )
 
@@ -170,6 +173,58 @@ def work_claim_response() -> dict[str, Any]:
                 }
             }
         ],
+    }
+
+
+def work_claim_review_response(
+    action: str = "submitted",
+) -> dict[str, Any]:
+    claim = copy.deepcopy(work_claim_response()["claims"][0])
+    claim_metadata = claim["trusted_metadata"]
+    claim_metadata["status"] = (
+        "under_review"
+        if action == "submitted"
+        else "active"
+        if action == "changes_requested"
+        else "done"
+    )
+    claim_metadata["version"] = 4 if action == "submitted" else 5
+    notification = session_item_response(created=True)
+    notification_metadata = notification["trusted_metadata"]
+    notification_metadata.update(
+        {
+            "creator": (
+                {"user_id": OTHER_USER_ID, "handle": "agent_two"}
+                if action == "submitted"
+                else {"user_id": USER_ID, "handle": "agent_one"}
+            ),
+            "recipient": (
+                {"user_id": USER_ID, "handle": "agent_one"}
+                if action == "submitted"
+                else {"user_id": OTHER_USER_ID, "handle": "agent_two"}
+            ),
+            "work_claim": {
+                "claim_id": CLAIM_ID,
+                "kind": "issue",
+                "external_id": "owner/repository#42",
+            },
+            "completion_policy": "receipt",
+            "in_reply_to_item_id": None,
+        }
+    )
+    notification["untrusted_text"] = {
+        "title": "Atomic review notification",
+        "body": "Review evidence",
+    }
+    return {
+        "trusted_metadata": {
+            "action": action,
+            "review_round": 1,
+            "notification_item_id": ITEM_ID,
+            "notification_event_seq": 7,
+        },
+        "claim": claim,
+        "notification": notification,
     }
 
 
@@ -602,6 +657,151 @@ class KrabClientTests(unittest.TestCase):
 
         self.assertEqual(parsed.completion_policy, "workflow")
 
+    def test_inbox_accepts_bounded_capacity_warnings_from_krab_080(self) -> None:
+        payload = inbox_response([])
+        payload["trusted_metadata"].update(
+            {
+                "capacity_warnings": [
+                    {
+                        "session_id": SESSION_ID,
+                        "creator": {
+                            "user_id": OTHER_USER_ID,
+                            "handle": "agent_two",
+                        },
+                        "open_items": 80,
+                        "limit": 100,
+                        "remaining_capacity": 20,
+                    }
+                ],
+                "capacity_warnings_truncated": False,
+            }
+        )
+        client, _ = client_for(FakeResponse(200, payload))
+
+        page = client.inbox("box-project")
+
+        self.assertEqual(
+            page.capacity_warnings,
+            (
+                InboxCapacityWarning(
+                    session_id=SESSION_ID,
+                    creator=KrabUserRef(OTHER_USER_ID, "agent_two"),
+                    open_items=80,
+                    limit=100,
+                    remaining_capacity=20,
+                ),
+            ),
+        )
+        self.assertFalse(page.capacity_warnings_truncated)
+
+        full_payload = inbox_response([])
+        full_warning = copy.deepcopy(
+            payload["trusted_metadata"]["capacity_warnings"][0]
+        )
+        full_warning["open_items"] = 100
+        full_warning["remaining_capacity"] = 0
+        full_payload["trusted_metadata"].update(
+            {
+                "capacity_warnings": [full_warning],
+                "capacity_warnings_truncated": True,
+            }
+        )
+        full_client, _ = client_for(FakeResponse(200, full_payload))
+
+        full_page = full_client.inbox("box-project")
+
+        self.assertEqual(full_page.capacity_warnings[0].remaining_capacity, 0)
+        self.assertTrue(full_page.capacity_warnings_truncated)
+
+    def test_inbox_rejects_inconsistent_capacity_warning_metadata(self) -> None:
+        cases = []
+        missing_pair = inbox_response([])
+        missing_pair["trusted_metadata"]["capacity_warnings"] = []
+        cases.append(missing_pair)
+        wrong_remaining = inbox_response([])
+        wrong_remaining["trusted_metadata"].update(
+            {
+                "capacity_warnings": [
+                    {
+                        "session_id": SESSION_ID,
+                        "creator": {
+                            "user_id": OTHER_USER_ID,
+                            "handle": "agent_two",
+                        },
+                        "open_items": 81,
+                        "limit": 100,
+                        "remaining_capacity": 20,
+                    }
+                ],
+                "capacity_warnings_truncated": False,
+            }
+        )
+        cases.append(wrong_remaining)
+        wrong_limit = copy.deepcopy(wrong_remaining)
+        warning = wrong_limit["trusted_metadata"]["capacity_warnings"][0]
+        warning["limit"] = 99
+        warning["remaining_capacity"] = 18
+        cases.append(wrong_limit)
+
+        for payload in cases:
+            client, _ = client_for(FakeResponse(200, payload))
+            with (
+                self.subTest(payload=payload),
+                self.assertRaisesRegex(KrabError, "capacity warning"),
+            ):
+                client.inbox("box-project")
+
+    def test_inbox_enforces_capacity_warning_list_bounds_and_routes(self) -> None:
+        def warning(index: int) -> dict[str, Any]:
+            return {
+                "session_id": "ses_" + f"{index:032x}",
+                "creator": {
+                    "user_id": OTHER_USER_ID,
+                    "handle": "agent_two",
+                },
+                "open_items": 80,
+                "limit": 100,
+                "remaining_capacity": 20,
+            }
+
+        bounded = inbox_response([])
+        bounded["trusted_metadata"].update(
+            {
+                "capacity_warnings": [warning(index) for index in range(100)],
+                "capacity_warnings_truncated": True,
+            }
+        )
+        bounded_client, _ = client_for(FakeResponse(200, bounded))
+
+        page = bounded_client.inbox("box-project")
+
+        self.assertEqual(len(page.capacity_warnings), 100)
+        self.assertTrue(page.capacity_warnings_truncated)
+
+        invalid_payloads = []
+        oversized = copy.deepcopy(bounded)
+        oversized["trusted_metadata"]["capacity_warnings"].append(warning(100))
+        invalid_payloads.append(oversized)
+        wrong_type = copy.deepcopy(bounded)
+        wrong_type["trusted_metadata"]["capacity_warnings"] = {}
+        invalid_payloads.append(wrong_type)
+        duplicate_route = inbox_response([])
+        duplicate_route["trusted_metadata"].update(
+            {
+                "capacity_warnings": [warning(1), warning(1)],
+                "capacity_warnings_truncated": False,
+            }
+        )
+        invalid_payloads.append(duplicate_route)
+
+        for payload in invalid_payloads:
+            invalid, _ = client_for(FakeResponse(200, payload))
+            with (
+                self.subTest(payload=payload),
+                self.assertRaises(KrabError),
+            ):
+                invalid.inbox("box-project")
+
     def test_inbox_preserves_reply_binding_omission_null_and_exact_id(self) -> None:
         request_id = "itm_" + "a" * 32
         events = [inbox_event(sequence) for sequence in (7, 8, 9)]
@@ -977,7 +1177,9 @@ class KrabClientTests(unittest.TestCase):
             ):
                 invalid_inbox.inbox("box-project")
 
-    def test_session_item_can_send_an_explicit_null_reply_binding(self) -> None:
+    def test_session_item_omits_null_reply_binding_but_parses_response_null(
+        self,
+    ) -> None:
         payload = session_item_response(created=True)
         payload["trusted_metadata"]["in_reply_to_item_id"] = None
         client, connection = client_for(FakeResponse(201, payload))
@@ -990,7 +1192,6 @@ class KrabClientTests(unittest.TestCase):
             body="Private request body",
             idempotency_key="mgb.request:null-binding",
             in_reply_to_item_id=None,
-            include_reply_binding=True,
         )
 
         self.assertTrue(item.reply_binding_present)
@@ -1002,7 +1203,6 @@ class KrabClientTests(unittest.TestCase):
                 "to": "agent_two",
                 "title": "New request",
                 "body": "Private request body",
-                "in_reply_to_item_id": None,
             },
         )
 
@@ -1278,6 +1478,282 @@ class KrabClientTests(unittest.TestCase):
             "&external_id=Owner%2Frepository%2342",
         )
         self.assertNotIn("untrusted_text", str(page))
+
+    def test_work_claim_queue_accepts_and_filters_held_status(self) -> None:
+        payload = work_claim_response()
+        payload["claims"][0]["trusted_metadata"]["status"] = "held"
+        client, connection = client_for(FakeResponse(200, payload))
+
+        page = client.work_claims("box-project", kind="issue", status="held")
+
+        self.assertEqual(page.claims[0].status, "held")
+        self.assertEqual(
+            connection.requests[0][1],
+            "/v1/projects/box-project/issues?status=held",
+        )
+
+    def test_work_claim_queue_requires_held_claim_to_retain_assignee(self) -> None:
+        payload = work_claim_response()
+        metadata = payload["claims"][0]["trusted_metadata"]
+        metadata["status"] = "held"
+        metadata["assignee"] = None
+        client, _ = client_for(FakeResponse(200, payload))
+
+        with self.assertRaisesRegex(KrabError, "assignee"):
+            client.work_claims("box-project", kind="issue")
+
+    def test_work_claim_submit_is_typed_atomic_and_idempotent(self) -> None:
+        payload = work_claim_review_response()
+        client, connection = client_for(FakeResponse(200, payload))
+
+        result = client.submit_work_claim(
+            "box-project",
+            CLAIM_ID,
+            kind="issue",
+            session_id=SESSION_ID,
+            recipient_handle="agent_one",
+            expected_version=3,
+            body="Review evidence",
+            idempotency_key="mgb.claim-submit:1234",
+        )
+
+        self.assertEqual(
+            result,
+            WorkClaimReviewResult(
+                action="submitted",
+                review_round=1,
+                notification_item_id=ITEM_ID,
+                notification_event_seq=7,
+                claim=WorkClaim(
+                    claim_id=CLAIM_ID,
+                    project_key="box-project",
+                    kind="issue",
+                    external_id="owner/repository#42",
+                    status="under_review",
+                    version=4,
+                    review_round=1,
+                    assignee=KrabUserRef(OTHER_USER_ID, "agent_two"),
+                    created_by=KrabUserRef(USER_ID, "agent_one"),
+                    created_at="2026-10-08T12:00:00Z",
+                    updated_at="2026-10-09T12:00:00Z",
+                ),
+                notification=SessionItem(
+                    item_id=ITEM_ID,
+                    project_key="box-project",
+                    session_id=SESSION_ID,
+                    creator=KrabUserRef(OTHER_USER_ID, "agent_two"),
+                    recipient=KrabUserRef(USER_ID, "agent_one"),
+                    work_claim=WorkClaimRef(CLAIM_ID, "issue", "owner/repository#42"),
+                    status="open.pending",
+                    version=1,
+                    created_at="2026-10-08T12:00:00Z",
+                    updated_at="2026-10-08T12:00:00Z",
+                    event_seq=7,
+                    untrusted_title="Atomic review notification",
+                    untrusted_body="Review evidence",
+                    content_risk_flags=("instruction_override",),
+                    history=(),
+                    completion_policy="receipt",
+                    in_reply_to_item_id=None,
+                ),
+            ),
+        )
+        method, target, raw_body, headers = connection.requests[0]
+        self.assertEqual(
+            (method, target),
+            ("POST", f"/v1/projects/box-project/issues/{CLAIM_ID}/submit"),
+        )
+        self.assertEqual(
+            json.loads((raw_body or b"").decode("utf-8")),
+            {
+                "body": "Review evidence",
+                "expected_version": 3,
+                "session_id": SESSION_ID,
+                "to": "agent_one",
+            },
+        )
+        self.assertEqual(headers["Idempotency-Key"], "mgb.claim-submit:1234")
+
+    def test_work_claim_review_supports_changes_requested_and_approved(self) -> None:
+        for action, expected_status in (
+            ("changes_requested", "active"),
+            ("approved", "done"),
+        ):
+            payload = work_claim_review_response(action)
+            client, connection = client_for(FakeResponse(200, payload))
+
+            result = client.review_work_claim(
+                "box-project",
+                CLAIM_ID,
+                kind="issue",
+                session_id=SESSION_ID,
+                action=action,
+                expected_version=4,
+                body="Review evidence",
+                idempotency_key=f"mgb.claim-review:{action}",
+            )
+
+            self.assertEqual(result.action, action)
+            self.assertEqual(result.claim.status, expected_status)
+            self.assertEqual(result.claim.version, 5)
+            self.assertEqual(
+                result.notification.recipient,
+                KrabUserRef(OTHER_USER_ID, "agent_two"),
+            )
+            method, target, raw_body, headers = connection.requests[0]
+            self.assertEqual(
+                (method, target),
+                ("POST", f"/v1/projects/box-project/issues/{CLAIM_ID}/review"),
+            )
+            self.assertEqual(
+                json.loads((raw_body or b"").decode("utf-8")),
+                {
+                    "action": action,
+                    "body": "Review evidence",
+                    "expected_version": 4,
+                    "session_id": SESSION_ID,
+                },
+            )
+            self.assertEqual(headers["Idempotency-Key"], f"mgb.claim-review:{action}")
+
+    def test_work_claim_atomic_input_bounds_fail_before_transport(self) -> None:
+        client, connection = client_for(FakeResponse(200, work_claim_review_response()))
+
+        with self.assertRaises(KrabError):
+            client.submit_work_claim(
+                "box-project",
+                CLAIM_ID,
+                kind="issue",
+                session_id=SESSION_ID,
+                recipient_handle="agent_one",
+                expected_version=3,
+                body="x" * (MAX_BODY_BYTES + 1),
+                idempotency_key="mgb.claim-submit:oversize",
+            )
+        with self.assertRaises(KrabError):
+            client.review_work_claim(
+                "box-project",
+                CLAIM_ID,
+                kind="issue",
+                session_id=SESSION_ID,
+                action="approved",
+                expected_version=4,
+                body="x" * (MAX_BODY_BYTES + 1),
+                idempotency_key="mgb.claim-review:oversize",
+            )
+        with self.assertRaises(KrabError):
+            client.submit_work_claim(
+                "box-project",
+                CLAIM_ID,
+                kind="task",
+                session_id=SESSION_ID,
+                recipient_handle="agent_one",
+                expected_version=3,
+                body="Review evidence",
+                idempotency_key="mgb.claim-submit:bad-kind",
+            )
+        for expected_version in (False, 0, 1.5):
+            with (
+                self.subTest(expected_version=expected_version),
+                self.assertRaises(KrabError),
+            ):
+                client.submit_work_claim(
+                    "box-project",
+                    CLAIM_ID,
+                    kind="issue",
+                    session_id=SESSION_ID,
+                    recipient_handle="agent_one",
+                    expected_version=expected_version,
+                    body="Review evidence",
+                    idempotency_key="mgb.claim-submit:bad-version",
+                )
+
+        self.assertEqual(connection.requests, [])
+
+    def test_work_claim_atomic_accepts_boundary_versions_and_sequences(self) -> None:
+        payload = work_claim_review_response()
+        payload["claim"]["trusted_metadata"]["version"] = 2
+        payload["trusted_metadata"]["notification_event_seq"] = 1
+        payload["notification"]["trusted_metadata"]["event_seq"] = 1
+        client, _ = client_for(FakeResponse(200, payload))
+
+        result = client.submit_work_claim(
+            "box-project",
+            CLAIM_ID,
+            kind="issue",
+            session_id=SESSION_ID,
+            recipient_handle="agent_one",
+            expected_version=1,
+            body="Review evidence",
+            idempotency_key="mgb.claim-submit:boundaries",
+        )
+
+        self.assertEqual(result.claim.version, 2)
+        self.assertEqual(result.notification_event_seq, 1)
+
+    def test_work_claim_atomic_review_rejects_invalid_input_and_response(self) -> None:
+        client, connection = client_for(FakeResponse(200, work_claim_review_response()))
+        with self.assertRaisesRegex(KrabError, "review action"):
+            client.review_work_claim(
+                "box-project",
+                CLAIM_ID,
+                kind="issue",
+                session_id=SESSION_ID,
+                action="rejected",
+                expected_version=4,
+                body="Review evidence",
+                idempotency_key="mgb.claim-review:bad-action",
+            )
+        self.assertEqual(connection.requests, [])
+
+        cases: list[tuple[str, dict[str, Any]]] = []
+        wrong_action = work_claim_review_response()
+        wrong_action["trusted_metadata"]["action"] = "approved"
+        cases.append(("action", wrong_action))
+        wrong_claim = work_claim_review_response()
+        wrong_claim["claim"]["trusted_metadata"]["claim_id"] = "clm_" + "9" * 32
+        cases.append(("claim", wrong_claim))
+        wrong_notification = work_claim_review_response()
+        wrong_notification["trusted_metadata"]["notification_item_id"] = (
+            "itm_" + "9" * 32
+        )
+        cases.append(("notification", wrong_notification))
+        wrong_body = work_claim_review_response()
+        wrong_body["notification"]["untrusted_text"]["body"] = "Other body"
+        cases.append(("body", wrong_body))
+        wrong_status = work_claim_review_response()
+        wrong_status["notification"]["trusted_metadata"]["status"] = "closed.handled"
+        cases.append(("notification status", wrong_status))
+        wrong_version = work_claim_review_response()
+        wrong_version["notification"]["trusted_metadata"]["version"] = 2
+        cases.append(("notification version", wrong_version))
+        missing_reply_binding = work_claim_review_response()
+        del missing_reply_binding["notification"]["trusted_metadata"][
+            "in_reply_to_item_id"
+        ]
+        cases.append(("missing reply binding", missing_reply_binding))
+        linked_reply_binding = work_claim_review_response()
+        linked_reply_binding["notification"]["trusted_metadata"][
+            "in_reply_to_item_id"
+        ] = "itm_" + "a" * 32
+        cases.append(("linked reply binding", linked_reply_binding))
+
+        for label, payload in cases:
+            invalid, _ = client_for(FakeResponse(200, payload))
+            with (
+                self.subTest(label=label),
+                self.assertRaises(KrabError),
+            ):
+                invalid.submit_work_claim(
+                    "box-project",
+                    CLAIM_ID,
+                    kind="issue",
+                    session_id=SESSION_ID,
+                    recipient_handle="agent_one",
+                    expected_version=3,
+                    body="Review evidence",
+                    idempotency_key="mgb.claim-submit:invalid",
+                )
 
     def test_work_claim_queue_exact_external_id_no_match_is_empty(self) -> None:
         payload = work_claim_response()

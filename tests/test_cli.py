@@ -144,6 +144,12 @@ class FakeControlPlane:
         self.calls.append(("krab.claims", kwargs))
         return {"project_key": "box-project", "kind": "issue", "claims": []}
 
+    def submit_krab_work_claim(self, **kwargs: object) -> dict[str, object]:
+        return self._called("krab.claim-submit", **kwargs)
+
+    def review_krab_work_claim(self, **kwargs: object) -> dict[str, object]:
+        return self._called("krab.claim-review", **kwargs)
+
     def create_krab_session(self, **kwargs: object) -> dict[str, object]:
         return self._called("krab.session-create", **kwargs)
 
@@ -789,6 +795,8 @@ class CLITests(unittest.TestCase):
                     ("projects", "list projects visible to one Krab identity"),
                     ("sessions", "list sessions visible in one Krab project"),
                     ("claims", "read one bounded Krab work-claim queue"),
+                    ("claim-submit", "atomically submit one claim for review"),
+                    ("claim-review", "atomically record one claim verdict"),
                     ("session-create", "create a bounded Krab session"),
                     ("session-close", "close a terminal Krab session"),
                     ("inbox", "read one identity's bounded project inbox"),
@@ -1277,6 +1285,23 @@ class CLITests(unittest.TestCase):
                 ("krab", "projects"): ("--as-user",),
                 ("krab", "sessions"): ("--as-user",),
                 ("krab", "claims"): ("--as-user", "--kind"),
+                ("krab", "claim-submit"): (
+                    "--as-user",
+                    "--kind",
+                    "--session",
+                    "--to",
+                    "--expected-version",
+                    "--body-file",
+                    "--idempotency-key",
+                ),
+                ("krab", "claim-review"): (
+                    "--as-user",
+                    "--kind",
+                    "--session",
+                    "--expected-version",
+                    "--body-file",
+                    "--idempotency-key",
+                ),
                 ("krab", "session-create"): (
                     "--as-user",
                     "--label",
@@ -1666,15 +1691,28 @@ class CLITests(unittest.TestCase):
             choices,
             {
                 (("worker-storage", "pool-add"), "backend"): ("docker_tmpfs_v1",),
-                (("krab", "instance-add"), "schema_contract"): (7, 8),
-                (("krab", "instance-contract"), "schema_contract"): (7, 8),
+                (("krab", "instance-add"), "schema_contract"): (7, 8, 9),
+                (("krab", "instance-contract"), "schema_contract"): (7, 8, 9),
                 (("krab", "claims"), "kind"): ("issue", "pull_request"),
                 (("krab", "claims"), "status"): (
                     "available",
                     "claimed",
                     "active",
+                    "held",
                     "under_review",
                     "done",
+                ),
+                (("krab", "claim-submit"), "kind"): (
+                    "issue",
+                    "pull_request",
+                ),
+                (("krab", "claim-review"), "kind"): (
+                    "issue",
+                    "pull_request",
+                ),
+                (("krab", "claim-review"), "action"): (
+                    "changes_requested",
+                    "approved",
                 ),
                 (("krab", "send"), "completion_policy"): (
                     "workflow",
@@ -2087,6 +2125,85 @@ class CLITests(unittest.TestCase):
                     },
                 ),
                 {"project_key": "box-project", "kind": "issue", "claims": []},
+            ),
+            (
+                "krab.claim-submit",
+                [
+                    "krab",
+                    "claim-submit",
+                    "local",
+                    "box-project",
+                    "clm_" + "3" * 32,
+                    "--as-user",
+                    "agent_one",
+                    "--kind",
+                    "issue",
+                    "--session",
+                    "ses_" + "1" * 32,
+                    "--to",
+                    "agent_two",
+                    "--expected-version",
+                    "3",
+                    "--body-file",
+                    str(message_body),
+                    "--idempotency-key",
+                    "mgb.claim-submit:1234",
+                ],
+                (
+                    "krab.claim-submit",
+                    {
+                        "instance_name": "local",
+                        "krab_handle": "agent_one",
+                        "project_key": "box-project",
+                        "claim_id": "clm_" + "3" * 32,
+                        "kind": "issue",
+                        "session_id": "ses_" + "1" * 32,
+                        "recipient_handle": "agent_two",
+                        "expected_version": 3,
+                        "body": "Private coordinator message",
+                        "idempotency_key": "mgb.claim-submit:1234",
+                    },
+                ),
+                {"operation": "krab.claim-submit"},
+            ),
+            (
+                "krab.claim-review",
+                [
+                    "krab",
+                    "claim-review",
+                    "local",
+                    "box-project",
+                    "clm_" + "3" * 32,
+                    "changes_requested",
+                    "--as-user",
+                    "agent_one",
+                    "--kind",
+                    "issue",
+                    "--session",
+                    "ses_" + "1" * 32,
+                    "--expected-version",
+                    "4",
+                    "--body-file",
+                    str(review_note),
+                    "--idempotency-key",
+                    "mgb.claim-review:1234",
+                ],
+                (
+                    "krab.claim-review",
+                    {
+                        "instance_name": "local",
+                        "krab_handle": "agent_one",
+                        "project_key": "box-project",
+                        "claim_id": "clm_" + "3" * 32,
+                        "kind": "issue",
+                        "session_id": "ses_" + "1" * 32,
+                        "action": "changes_requested",
+                        "expected_version": 4,
+                        "body": "Please address the findings.",
+                        "idempotency_key": "mgb.claim-review:1234",
+                    },
+                ),
+                {"operation": "krab.claim-review"},
             ),
             (
                 "krab.session-create",
@@ -2993,6 +3110,8 @@ class CLITests(unittest.TestCase):
                 "projects": "list projects visible to one Krab identity",
                 "sessions": "list sessions visible in one Krab project",
                 "claims": "read one bounded Krab work-claim queue",
+                "claim-submit": "atomically submit one claim for review",
+                "claim-review": "atomically record one claim verdict",
                 "session-create": "create a bounded Krab session",
                 "session-close": "close a terminal Krab session",
                 "inbox": "read one identity's bounded project inbox",

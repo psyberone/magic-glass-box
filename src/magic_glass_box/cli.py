@@ -383,13 +383,15 @@ def build_parser() -> argparse.ArgumentParser:
     instance_add = krab_commands.add_parser("instance-add", help="add a Krab origin")
     instance_add.add_argument("name")
     instance_add.add_argument("--url", required=True)
-    instance_add.add_argument("--schema-contract", type=int, choices=(7, 8), default=7)
+    instance_add.add_argument(
+        "--schema-contract", type=int, choices=(7, 8, 9), default=7
+    )
     instance_contract = krab_commands.add_parser(
         "instance-contract", help="select a Krab wire contract"
     )
     instance_contract.add_argument("instance")
     instance_contract.add_argument(
-        "--schema-contract", type=int, choices=(7, 8), required=True
+        "--schema-contract", type=int, choices=(7, 8, 9), required=True
     )
     instance_contract.add_argument("--expected-version", type=int, required=True)
     identity_add = krab_commands.add_parser(
@@ -427,10 +429,40 @@ def build_parser() -> argparse.ArgumentParser:
     claims.add_argument("--kind", required=True, choices=("issue", "pull_request"))
     claims.add_argument(
         "--status",
-        choices=("available", "claimed", "active", "under_review", "done"),
+        choices=("available", "claimed", "active", "held", "under_review", "done"),
     )
     claims.add_argument("--assignee")
     claims.add_argument("--external-id")
+    claim_submit = krab_commands.add_parser(
+        "claim-submit", help="atomically submit one claim for review"
+    )
+    claim_submit.add_argument("instance")
+    claim_submit.add_argument("project_key")
+    claim_submit.add_argument("claim_id")
+    claim_submit.add_argument("--as-user", required=True, dest="krab_handle")
+    claim_submit.add_argument(
+        "--kind", required=True, choices=("issue", "pull_request")
+    )
+    claim_submit.add_argument("--session", required=True, dest="session_id")
+    claim_submit.add_argument("--to", required=True, dest="recipient_handle")
+    claim_submit.add_argument("--expected-version", required=True, type=int)
+    claim_submit.add_argument("--body-file", required=True, type=Path)
+    claim_submit.add_argument("--idempotency-key", required=True)
+    claim_review = krab_commands.add_parser(
+        "claim-review", help="atomically record one claim verdict"
+    )
+    claim_review.add_argument("instance")
+    claim_review.add_argument("project_key")
+    claim_review.add_argument("claim_id")
+    claim_review.add_argument("action", choices=("changes_requested", "approved"))
+    claim_review.add_argument("--as-user", required=True, dest="krab_handle")
+    claim_review.add_argument(
+        "--kind", required=True, choices=("issue", "pull_request")
+    )
+    claim_review.add_argument("--session", required=True, dest="session_id")
+    claim_review.add_argument("--expected-version", required=True, type=int)
+    claim_review.add_argument("--body-file", required=True, type=Path)
+    claim_review.add_argument("--idempotency-key", required=True)
     session_create = krab_commands.add_parser(
         "session-create", help="create a bounded Krab session"
     )
@@ -1849,6 +1881,44 @@ def _dispatch(
                     status=args.status,
                     assignee=args.assignee,
                     external_id=args.external_id,
+                )
+            )
+        if args.krab_command == "claim-submit":
+            return _krab_object(
+                control.submit_krab_work_claim(
+                    instance_name=args.instance,
+                    krab_handle=args.krab_handle,
+                    project_key=args.project_key,
+                    claim_id=args.claim_id,
+                    kind=args.kind,
+                    session_id=args.session_id,
+                    recipient_handle=args.recipient_handle,
+                    expected_version=args.expected_version,
+                    body=_text_file(
+                        args.body_file,
+                        maximum=MAX_BODY_BYTES,
+                        label="Krab body",
+                    ),
+                    idempotency_key=args.idempotency_key,
+                )
+            )
+        if args.krab_command == "claim-review":
+            return _krab_object(
+                control.review_krab_work_claim(
+                    instance_name=args.instance,
+                    krab_handle=args.krab_handle,
+                    project_key=args.project_key,
+                    claim_id=args.claim_id,
+                    kind=args.kind,
+                    session_id=args.session_id,
+                    action=args.action,
+                    expected_version=args.expected_version,
+                    body=_text_file(
+                        args.body_file,
+                        maximum=MAX_BODY_BYTES,
+                        label="Krab body",
+                    ),
+                    idempotency_key=args.idempotency_key,
                 )
             )
         if args.krab_command == "session-create":

@@ -31,6 +31,7 @@ from magic_glass_box.krab import KrabIdentity
 from magic_glass_box.storage.schema import (
     SCHEMA_V53,
     SCHEMA_V54,
+    SCHEMA_V55,
     WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA,
 )
 
@@ -127,6 +128,15 @@ class DatabaseTests(unittest.TestCase):
             (schema_eight["schema_contract"], schema_eight["contract_version"]),
             (8, 1),
         )
+        schema_nine = self.database.create_krab_instance(
+            "Atomic Krab",
+            "http://127.0.0.1:8768",
+            schema_contract=9,
+        )
+        self.assertEqual(
+            (schema_nine["schema_contract"], schema_nine["contract_version"]),
+            (9, 1),
+        )
 
         selected = self.database.select_krab_schema_contract(
             "Local Krab",
@@ -149,6 +159,27 @@ class DatabaseTests(unittest.TestCase):
             ],
             [(1, None, 7), (2, 7, 8)],
         )
+        selected = self.database.select_krab_schema_contract(
+            "Local Krab",
+            schema_contract=9,
+            expected_version=2,
+        )
+        self.assertEqual(
+            (selected["schema_contract"], selected["contract_version"]),
+            (9, 3),
+        )
+        events = self.database.list_krab_schema_contract_events(self.instance["id"])
+        self.assertEqual(
+            [
+                (
+                    event["sequence"],
+                    event["from_schema_contract"],
+                    event["to_schema_contract"],
+                )
+                for event in events
+            ],
+            [(1, None, 7), (2, 7, 8), (3, 8, 9)],
+        )
         with self.database.connect() as connection:
             with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
                 connection.execute(
@@ -163,7 +194,7 @@ class DatabaseTests(unittest.TestCase):
                     (self.instance["id"],),
                 )
 
-        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 2"):
+        with self.assertRaisesRegex(ConcurrentUpdateError, "version is 3"):
             self.database.select_krab_schema_contract(
                 "Local Krab",
                 schema_contract=7,
@@ -172,10 +203,10 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ConflictError, "already selected"):
             self.database.select_krab_schema_contract(
                 "Local Krab",
-                schema_contract=8,
-                expected_version=2,
+                schema_contract=9,
+                expected_version=3,
             )
-        for invalid in (True, 6, 9, "8"):
+        for invalid in (True, 6, 10, "8"):
             with (
                 self.subTest(invalid=invalid),
                 self.assertRaisesRegex(ValidationError, "schema_contract"),
@@ -185,6 +216,101 @@ class DatabaseTests(unittest.TestCase):
                     "http://127.0.0.1:8767",
                     schema_contract=invalid,  # type: ignore[arg-type]
                 )
+
+    def test_schema_55_migration_adds_atomic_krab_contract_without_losing_links(
+        self,
+    ) -> None:
+        path = Path(self.temporary.name) / "schema-55.db"
+        connection = sqlite3.connect(path)
+        try:
+            Database._execute_statements(connection, SCHEMA_V55)
+            instance_id = "ksi_" + "7" * 32
+            identity_id = "kid_" + "8" * 32
+            project_id = "boxp_" + "9" * 32
+            created_at = "2026-12-02T12:00:00+00:00"
+            connection.execute(
+                "INSERT INTO krab_instances "
+                "(id, name, base_url, schema_contract, contract_version, "
+                "created_at, updated_at) VALUES (?, ?, ?, 8, 2, ?, ?)",
+                (
+                    instance_id,
+                    "Migrated Krab",
+                    "http://127.0.0.1:8780",
+                    created_at,
+                    created_at,
+                ),
+            )
+            connection.executemany(
+                "INSERT INTO krab_instance_contract_events "
+                "(krab_instance_id, sequence, from_schema_contract, "
+                "to_schema_contract, created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    (instance_id, 1, None, 7, created_at),
+                    (instance_id, 2, 7, 8, created_at),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO krab_identities "
+                "(id, krab_instance_id, krab_user_id, handle, token_version, "
+                "credential_ref, verified_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'agent_one', 1, 'file:/private/token', ?, ?, ?)",
+                (
+                    identity_id,
+                    instance_id,
+                    "usr_" + "1" * 32,
+                    created_at,
+                    created_at,
+                    created_at,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO projects "
+                "(id, krab_instance_id, krab_project_id, krab_project_key, "
+                "display_name, active, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'box-project', 'Box Project', 1, ?, ?)",
+                (
+                    project_id,
+                    instance_id,
+                    "prj_" + "2" * 32,
+                    created_at,
+                    created_at,
+                ),
+            )
+            connection.execute("PRAGMA user_version = 55")
+            connection.commit()
+        finally:
+            connection.close()
+        os.chmod(path, 0o600)
+
+        migrated = Database(path)
+        self.assertEqual(migrated.initialize()["schema_version"], SCHEMA_VERSION)
+        instance = migrated.get_krab_instance("Migrated Krab")
+        self.assertEqual(
+            (instance["schema_contract"], instance["contract_version"]),
+            (8, 2),
+        )
+        selected = migrated.select_krab_schema_contract(
+            "Migrated Krab", schema_contract=9, expected_version=2
+        )
+        self.assertEqual(
+            (selected["schema_contract"], selected["contract_version"]),
+            (9, 3),
+        )
+        with migrated.connect() as connection:
+            self.assertIsNone(connection.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM krab_identities WHERE id = ?",
+                    (identity_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM projects WHERE id = ?", (project_id,)
+                ).fetchone()[0],
+                1,
+            )
 
     def test_schema_53_migration_defaults_existing_krab_instances_to_seven(
         self,

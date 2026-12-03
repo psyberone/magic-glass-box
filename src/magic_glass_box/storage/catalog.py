@@ -251,8 +251,12 @@ class CatalogStorage:
 
     @staticmethod
     def _krab_schema_contract(value: object) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or value not in {7, 8}:
-            raise ValidationError("schema_contract must be 7 or 8")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value not in {7, 8, 9}
+        ):
+            raise ValidationError("schema_contract must be 7, 8, or 9")
         return value
 
     def create_krab_instance(

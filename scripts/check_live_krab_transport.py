@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--krab-schema",
         type=int,
-        choices=(7, 8),
+        choices=(7, 8, 9, 10),
         default=7,
         help="explicit Krab wire-schema contract to exercise",
     )
@@ -128,6 +128,71 @@ def _verify_published_reply_schema(krab_source: Path, schema: int) -> str:
     return "required_nullable_private_only"
 
 
+def _verify_published_atomic_schemas(krab_source: Path, schema: int) -> str:
+    if schema < 9:
+        return "not_available"
+    schema_root = krab_source.parent / "schemas" / "v1"
+    try:
+        resources = json.loads(
+            (schema_root / "resources.schema.json").read_text(encoding="utf-8")
+        )
+        submission = json.loads(
+            (schema_root / "submission-result.schema.json").read_text(encoding="utf-8")
+        )
+        review = json.loads(
+            (schema_root / "review-result.schema.json").read_text(encoding="utf-8")
+        )
+        claim_statuses = resources["$defs"]["claim"]["properties"]["trusted_metadata"][
+            "properties"
+        ]["status"]["enum"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise RuntimeError("invalid published Krab atomic-review schema") from exc
+    if claim_statuses != [
+        "available",
+        "claimed",
+        "active",
+        "held",
+        "under_review",
+        "done",
+    ]:
+        raise RuntimeError("published Krab claim status contract changed")
+    expected_top = {
+        "trusted_metadata",
+        "claim",
+        "notification",
+    }
+    for name, document in (("submission", submission), ("review", review)):
+        if (
+            document.get("type") != "object"
+            or document.get("additionalProperties") is not False
+            or set(document.get("required", ())) != expected_top
+            or set(document.get("properties", ())) != expected_top
+        ):
+            raise RuntimeError(f"published Krab {name} result shape changed")
+        metadata = document["properties"]["trusted_metadata"]
+        if (
+            metadata.get("type") != "object"
+            or metadata.get("additionalProperties") is not False
+            or set(metadata.get("required", ()))
+            != {
+                "action",
+                "review_round",
+                "notification_item_id",
+                "notification_event_seq",
+            }
+        ):
+            raise RuntimeError(f"published Krab {name} metadata shape changed")
+    if submission["properties"]["trusted_metadata"]["properties"]["action"] != {
+        "const": "submitted"
+    }:
+        raise RuntimeError("published Krab submission action changed")
+    if review["properties"]["trusted_metadata"]["properties"]["action"] != {
+        "enum": ["changes_requested", "approved"]
+    }:
+        raise RuntimeError("published Krab review actions changed")
+    return "submission_and_review_exact"
+
+
 def main() -> int:
     args = parse_args()
     krab_source = args.krab_source.expanduser().resolve()
@@ -149,6 +214,10 @@ def main() -> int:
     published_reply_schema = _verify_published_reply_schema(
         krab_source, args.krab_schema
     )
+    published_atomic_schemas = _verify_published_atomic_schemas(
+        krab_source, args.krab_schema
+    )
+    mgb_schema_contract = min(args.krab_schema, 9)
 
     from magic_glass_box.cli import main as cli_main
     from magic_glass_box.credentials import PrivateFileCredentialResolver
@@ -175,49 +244,58 @@ def main() -> int:
         krab_database.add_project_member("box-project", "agent_one", "coordinator")
         krab_database.add_project_member("box-project", "reviewer", "member")
         agent_actor = krab_database.authenticate(agent_token)
+        reviewer_actor = krab_database.authenticate(reviewer_token)
         if agent_actor is None:
             raise RuntimeError("live agent token did not authenticate")
-        claim = (
-            KrabService(krab_database)
-            .create_work_claim(
-                agent_actor,
-                "box-project",
-                "issue",
-                {"external_id": "owner/repository#42"},
-                "mgb.live.claim:0001",
-            )
-            .payload["trusted_metadata"]
-        )
+        if reviewer_actor is None:
+            raise RuntimeError("live reviewer token did not authenticate")
+        krab_service = KrabService(krab_database)
+        claim = krab_service.create_work_claim(
+            agent_actor,
+            "box-project",
+            "issue",
+            {"external_id": "owner/repository#42"},
+            "mgb.live.claim:0001",
+        ).payload["trusted_metadata"]
         other_claim: dict[str, object] | None = None
-        if args.krab_schema == 8:
+        if args.krab_schema >= 8:
             krab_database.create_project("other-project", "Other compatibility project")
             krab_database.add_project_member(
                 "other-project", "agent_one", "coordinator"
             )
-            other_claim = (
-                KrabService(krab_database)
-                .create_work_claim(
-                    agent_actor,
-                    "other-project",
-                    "issue",
-                    {"external_id": "owner/repository#42"},
-                    "mgb.live.other-claim:0001",
-                )
-                .payload["trusted_metadata"]
-            )
-        session = (
-            KrabService(krab_database)
-            .create_session(
+            other_claim = krab_service.create_work_claim(
                 agent_actor,
+                "other-project",
+                "issue",
+                {"external_id": "owner/repository#42"},
+                "mgb.live.other-claim:0001",
+            ).payload["trusted_metadata"]
+        session = krab_service.create_session(
+            agent_actor,
+            "box-project",
+            {
+                "label": "Interaction transport",
+                "participants": ["agent_one", "reviewer"],
+            },
+            "mgb.live.session:0001",
+        ).payload["trusted_metadata"]["session_id"]
+        if args.krab_schema >= 9:
+            krab_service.claim_work(
+                reviewer_actor,
                 "box-project",
-                {
-                    "label": "Interaction transport",
-                    "participants": ["agent_one", "reviewer"],
-                },
-                "mgb.live.session:0001",
+                "issue",
+                claim["claim_id"],
+                {"expected_version": 1},
+                "mgb.live.claim-take:0001",
             )
-            .payload["trusted_metadata"]["session_id"]
-        )
+            krab_service.change_work_status(
+                reviewer_actor,
+                "box-project",
+                "issue",
+                claim["claim_id"],
+                {"status": "active", "expected_version": 2},
+                "mgb.live.claim-active:0001",
+            )
 
         server = make_server(krab_database, port=0)
         port = int(server.server_address[1])
@@ -245,7 +323,11 @@ def main() -> int:
             database.initialize()
             operator = database.create_user("operator", "Local Operator")
             reviewer = database.create_user("reviewer", "Human Reviewer")
-            instance = database.create_krab_instance("Live Krab", base_url)
+            instance = database.create_krab_instance(
+                "Live Krab",
+                base_url,
+                schema_contract=mgb_schema_contract,
+            )
             agent_identity = database.store_krab_identity(
                 instance["id"],
                 KrabIdentity(agent_user["id"], agent_user["handle"], 1),
@@ -364,7 +446,7 @@ def main() -> int:
             response_body = "LIVE PRIVATE HUMAN RESPONSE"
             private_texts = [request_body, response_body]
             rejected_bindings: list[str] = []
-            if args.krab_schema == 8:
+            if args.krab_schema >= 8:
                 missing_body = "LIVE PRIVATE MISSING LINK"
                 other_request_body = "LIVE PRIVATE OTHER REQUEST"
                 wrong_body = "LIVE PRIVATE WRONG LINK"
@@ -467,7 +549,7 @@ def main() -> int:
                 body=response_body,
                 idempotency_key="mgb.live.response:0001",
                 in_reply_to_item_id=(
-                    interaction["request_item_id"] if args.krab_schema == 8 else None
+                    interaction["request_item_id"] if args.krab_schema >= 8 else None
                 ),
             )
             if args.krab_schema == 7:
@@ -563,7 +645,7 @@ def main() -> int:
             project_activity_reply_binding = "absent"
 
             external_id_filter = "not_sent"
-            if args.krab_schema == 8:
+            if args.krab_schema >= 8:
                 exact = agent_client.work_claims(
                     "box-project",
                     kind="issue",
@@ -596,6 +678,101 @@ def main() -> int:
                 ):
                     raise RuntimeError("exact external-ID filtering lost scope")
                 external_id_filter = "exact_match_empty_miss_scoped"
+
+            atomic_claim_review = "not_available"
+            atomic_submit_replay = "not_available"
+            atomic_review_rounds: list[int] = []
+            atomic_final_status = "not_available"
+            if args.krab_schema >= 9:
+                first_submission_body = "LIVE PRIVATE FIRST SUBMISSION"
+                changes_body = "LIVE PRIVATE CHANGES REQUESTED"
+                second_submission_body = "LIVE PRIVATE SECOND SUBMISSION"
+                approval_body = "LIVE PRIVATE APPROVAL"
+                private_texts.extend(
+                    (
+                        first_submission_body,
+                        changes_body,
+                        second_submission_body,
+                        approval_body,
+                    )
+                )
+                first_submission = control.submit_krab_work_claim(
+                    instance_name="Live Krab",
+                    krab_handle="reviewer",
+                    project_key="box-project",
+                    claim_id=claim["claim_id"],
+                    kind="issue",
+                    session_id=session,
+                    recipient_handle="agent_one",
+                    expected_version=3,
+                    body=first_submission_body,
+                    idempotency_key="mgb.live.claim-submit:0001",
+                )
+                replayed_submission = control.submit_krab_work_claim(
+                    instance_name="Live Krab",
+                    krab_handle="reviewer",
+                    project_key="box-project",
+                    claim_id=claim["claim_id"],
+                    kind="issue",
+                    session_id=session,
+                    recipient_handle="agent_one",
+                    expected_version=3,
+                    body=first_submission_body,
+                    idempotency_key="mgb.live.claim-submit:0001",
+                )
+                if replayed_submission != first_submission:
+                    raise RuntimeError("atomic claim submission replay changed result")
+                requested_changes = control.review_krab_work_claim(
+                    instance_name="Live Krab",
+                    krab_handle="agent_one",
+                    project_key="box-project",
+                    claim_id=claim["claim_id"],
+                    kind="issue",
+                    session_id=session,
+                    action="changes_requested",
+                    expected_version=4,
+                    body=changes_body,
+                    idempotency_key="mgb.live.claim-review:changes-0001",
+                )
+                second_submission = control.submit_krab_work_claim(
+                    instance_name="Live Krab",
+                    krab_handle="reviewer",
+                    project_key="box-project",
+                    claim_id=claim["claim_id"],
+                    kind="issue",
+                    session_id=session,
+                    recipient_handle="agent_one",
+                    expected_version=5,
+                    body=second_submission_body,
+                    idempotency_key="mgb.live.claim-submit:0002",
+                )
+                approved = control.review_krab_work_claim(
+                    instance_name="Live Krab",
+                    krab_handle="agent_one",
+                    project_key="box-project",
+                    claim_id=claim["claim_id"],
+                    kind="issue",
+                    session_id=session,
+                    action="approved",
+                    expected_version=6,
+                    body=approval_body,
+                    idempotency_key="mgb.live.claim-review:approved-0001",
+                )
+                if requested_changes.claim.status != "active":
+                    raise RuntimeError("atomic changes request did not resume work")
+                atomic_review_rounds = [
+                    first_submission.review_round,
+                    second_submission.review_round,
+                ]
+                if atomic_review_rounds != [1, 2]:
+                    raise RuntimeError(
+                        "atomic submission review rounds are inconsistent"
+                    )
+                atomic_claim_review = "changes_then_approved"
+                atomic_submit_replay = "same_result"
+                atomic_final_status = approved.claim.status
+                if atomic_final_status != "done":
+                    raise RuntimeError("atomic approval did not complete the claim")
 
             control_plane_bytes = b"".join(
                 artifact.read_bytes()
@@ -644,8 +821,11 @@ def main() -> int:
                         "idempotency_replay": "same_item",
                         "reminder_idempotency_replay": "same_event",
                         "krab_schema_contract": args.krab_schema,
+                        "krab_database_schema": args.krab_schema,
+                        "mgb_schema_contract": mgb_schema_contract,
                         "krab_source_commit": source_commit,
                         "published_reply_schema": published_reply_schema,
+                        "published_atomic_schemas": published_atomic_schemas,
                         "request_reply_binding": request_reply_binding,
                         "reply_binding": reply_binding,
                         "private_inbox_reply_binding": (private_inbox_reply_binding),
@@ -654,6 +834,10 @@ def main() -> int:
                         ),
                         "rejected_response_bindings": rejected_bindings,
                         "external_id_filter": external_id_filter,
+                        "atomic_claim_review": atomic_claim_review,
+                        "atomic_submit_replay": atomic_submit_replay,
+                        "atomic_review_rounds": atomic_review_rounds,
+                        "atomic_final_status": atomic_final_status,
                         "private_content_persisted_by_mgb": False,
                         "control_room_role": "coordinator",
                         "control_room_claim_id": claim["claim_id"],

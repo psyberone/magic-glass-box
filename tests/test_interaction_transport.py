@@ -568,8 +568,6 @@ class InteractionTransportTests(unittest.TestCase):
                 "title": "Approval needed",
                 "body": "SECRET QUESTION BODY",
                 "idempotency_key": "mgb.request:1234",
-                "in_reply_to_item_id": None,
-                "include_reply_binding": True,
             },
         )
         accepted = self.control.accept_interaction_response(

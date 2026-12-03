@@ -203,8 +203,9 @@ exclusions, restore procedure, and credential boundary.
 
 An operator can bind a private Krab token by reference, then use the typed
 coordinator surface for project/session discovery, bounded inbox reads,
-idempotent sends and transitions, and explicit inbox acknowledgement. The
-token never enters MGB state or a worker. See
+idempotent sends and transitions, explicit inbox acknowledgement, and—under an
+explicit Krab contract-9 selection—atomic claim submission and reviewer
+verdicts. The token never enters MGB state or a worker. See
 [docs/krab-coordinator.md](docs/krab-coordinator.md).
 
 Start an inference connector with its credentials in its own private state,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-SCHEMA_VERSION = 55
+SCHEMA_VERSION = 56
 STATE_DIRECTORY_NAME = "magic-glass-box"
 DATABASE_FILENAME = "control-plane.db"
 LEGACY_STATE_DIRECTORY_NAME = "hexadecapus"
@@ -7111,6 +7111,82 @@ BEGIN
 END;
 """
 
+KRAB_SCHEMA_CONTRACT_V9_SCHEMA = """
+DROP TRIGGER krab_instance_contract_event_immutable_update;
+DROP TRIGGER krab_instance_contract_event_immutable_delete;
+
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE krab_instance_contract_events
+    RENAME TO krab_instance_contract_events_v55;
+ALTER TABLE krab_instances RENAME TO krab_instances_v55;
+
+CREATE TABLE krab_instances (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    base_url TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    schema_contract INTEGER NOT NULL DEFAULT 7
+        CHECK (schema_contract IN (7, 8, 9)),
+    contract_version INTEGER NOT NULL DEFAULT 1
+        CHECK (contract_version >= 1)
+) STRICT;
+
+INSERT INTO krab_instances (
+    id, name, base_url, created_at, updated_at,
+    schema_contract, contract_version
+)
+SELECT
+    id, name, base_url, created_at, updated_at,
+    schema_contract, contract_version
+FROM krab_instances_v55;
+
+CREATE TABLE krab_instance_contract_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    krab_instance_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence >= 1),
+    from_schema_contract INTEGER CHECK (from_schema_contract IN (7, 8, 9)),
+    to_schema_contract INTEGER NOT NULL
+        CHECK (to_schema_contract IN (7, 8, 9)),
+    created_at TEXT NOT NULL,
+    UNIQUE (krab_instance_id, sequence),
+    FOREIGN KEY (krab_instance_id)
+        REFERENCES krab_instances(id) ON DELETE RESTRICT,
+    CHECK (
+        (sequence = 1 AND from_schema_contract IS NULL)
+        OR (sequence > 1 AND from_schema_contract IS NOT NULL)
+    ),
+    CHECK (
+        from_schema_contract IS NULL
+        OR from_schema_contract != to_schema_contract
+    )
+) STRICT;
+
+INSERT INTO krab_instance_contract_events (
+    id, krab_instance_id, sequence, from_schema_contract,
+    to_schema_contract, created_at
+)
+SELECT
+    id, krab_instance_id, sequence, from_schema_contract,
+    to_schema_contract, created_at
+FROM krab_instance_contract_events_v55;
+
+DROP TABLE krab_instance_contract_events_v55;
+DROP TABLE krab_instances_v55;
+PRAGMA legacy_alter_table = OFF;
+
+CREATE TRIGGER krab_instance_contract_event_immutable_update
+BEFORE UPDATE ON krab_instance_contract_events
+BEGIN
+    SELECT RAISE(ABORT, 'Krab contract events are immutable');
+END;
+CREATE TRIGGER krab_instance_contract_event_immutable_delete
+BEFORE DELETE ON krab_instance_contract_events
+BEGIN
+    SELECT RAISE(ABORT, 'Krab contract events are immutable');
+END;
+"""
+
 WORKER_STORAGE_SCHEMA = """
 CREATE TABLE worker_storage_pools (
     id TEXT PRIMARY KEY,
@@ -7319,7 +7395,8 @@ SCHEMA_V51 = SCHEMA_V50 + WORKFLOW_PROVIDER_EFFECT_CONFORMANCE_SCHEMA
 SCHEMA_V52 = SCHEMA_V51 + WORKFLOW_ACCEPTED_CONTRACT_RECONCILIATION_SCHEMA
 SCHEMA_V53 = SCHEMA_V52 + ATTEMPT_FAILURE_CLASS_SCHEMA
 SCHEMA_V54 = SCHEMA_V53 + KRAB_SCHEMA_CONTRACT_SCHEMA
-SCHEMA = SCHEMA_V54 + WORKER_STORAGE_SCHEMA
+SCHEMA_V55 = SCHEMA_V54 + WORKER_STORAGE_SCHEMA
+SCHEMA = SCHEMA_V55 + KRAB_SCHEMA_CONTRACT_V9_SCHEMA
 MIGRATIONS = {
     1: INTERACTION_SCHEMA,
     2: WORK_ITEM_SCHEMA,
@@ -7375,4 +7452,5 @@ MIGRATIONS = {
     52: ATTEMPT_FAILURE_CLASS_SCHEMA,
     53: KRAB_SCHEMA_CONTRACT_SCHEMA,
     54: WORKER_STORAGE_SCHEMA,
+    55: KRAB_SCHEMA_CONTRACT_V9_SCHEMA,
 }

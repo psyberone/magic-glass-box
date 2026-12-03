@@ -18,6 +18,7 @@ from scripts.check_live_krab_transport import main
 class LiveKrabTransportProofTests(unittest.TestCase):
     LEGACY_COMMIT = "9557e79335dba961d88295c36121ac0a3308df2b"
     CANDIDATE_COMMIT = "6a8212e05ece17c5abfaf6f2f9c8f5ad918ee755"
+    STABLE_083_COMMIT = "19eae8ba451e42a898d9ececbe1c1826390989a8"
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -55,6 +56,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
         for name, commit in (
             ("legacy", cls.LEGACY_COMMIT),
             ("candidate", cls.CANDIDATE_COMMIT),
+            ("stable-083", cls.STABLE_083_COMMIT),
         ):
             checkout = subprocess.run(  # noqa: S603 - fixed local Git fixture argv
                 [
@@ -78,6 +80,7 @@ class LiveKrabTransportProofTests(unittest.TestCase):
                 raise RuntimeError(f"could not materialize the Krab {name} fixture")
         cls.legacy_source = root / "legacy" / "src"
         cls.candidate_source = root / "candidate" / "src"
+        cls.stable_083_source = root / "stable-083" / "src"
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -171,6 +174,43 @@ class LiveKrabTransportProofTests(unittest.TestCase):
             evidence["external_id_filter"], "exact_match_empty_miss_scoped"
         )
         self.assertFalse(evidence["private_content_persisted_by_mgb"])
+
+    def test_schema_10_stable_fixture_proves_atomic_review_loop(self) -> None:
+        repository = Path(__file__).resolve().parents[1]
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = str(repository / "src")
+        completed = subprocess.run(  # noqa: S603 - fixed local proof argv
+            [
+                sys.executable,
+                str(repository / "scripts" / "check_live_krab_transport.py"),
+                "--krab-source",
+                str(self.stable_083_source),
+                "--krab-schema",
+                "10",
+                "--expected-source-commit",
+                self.STABLE_083_COMMIT,
+            ],
+            cwd=repository,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        evidence = json.loads(completed.stdout)
+        self.assertEqual(evidence["krab_database_schema"], 10)
+        self.assertEqual(evidence["mgb_schema_contract"], 9)
+        self.assertEqual(evidence["krab_source_commit"], self.STABLE_083_COMMIT)
+        self.assertEqual(evidence["atomic_claim_review"], "changes_then_approved")
+        self.assertEqual(evidence["atomic_submit_replay"], "same_result")
+        self.assertEqual(evidence["atomic_review_rounds"], [1, 2])
+        self.assertEqual(evidence["atomic_final_status"], "done")
+        self.assertEqual(
+            evidence["published_atomic_schemas"],
+            "submission_and_review_exact",
+        )
 
     def test_schema_contract_mismatch_fails_without_fallback(self) -> None:
         with (

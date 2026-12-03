@@ -45,6 +45,7 @@ WORK_CLAIM_STATUSES = {
     "available",
     "claimed",
     "active",
+    "held",
     "under_review",
     "done",
 }
@@ -241,6 +242,15 @@ class InboxEvent:
 
 
 @dataclass(frozen=True)
+class InboxCapacityWarning:
+    session_id: str
+    creator: KrabUserRef
+    open_items: int
+    limit: int
+    remaining_capacity: int
+
+
+@dataclass(frozen=True)
 class InboxPage:
     project_key: str
     after: int
@@ -248,6 +258,8 @@ class InboxPage:
     acked_through: int
     unread: bool
     events: tuple[InboxEvent, ...]
+    capacity_warnings: tuple[InboxCapacityWarning, ...] = ()
+    capacity_warnings_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -289,6 +301,16 @@ class SessionItem:
     completion_policy: str = "workflow"
     in_reply_to_item_id: str | None = None
     reply_binding_present: bool = field(default=False, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class WorkClaimReviewResult:
+    action: str
+    review_round: int
+    notification_item_id: str
+    notification_event_seq: int
+    claim: WorkClaim
+    notification: SessionItem
 
 
 @dataclass(frozen=True)
@@ -650,6 +672,42 @@ def _inbox_event(value: object, *, project_key: str) -> InboxEvent:
         completion_policy=completion_policy,
         in_reply_to_item_id=in_reply_to_item_id,
         reply_binding_present=reply_binding_present,
+    )
+
+
+def _inbox_capacity_warning(value: object) -> InboxCapacityWarning:
+    warning = _exact_object(
+        value,
+        fields={
+            "session_id",
+            "creator",
+            "open_items",
+            "limit",
+            "remaining_capacity",
+        },
+        label="inbox capacity warning",
+    )
+    try:
+        session_id = validate_krab_id(warning["session_id"], "ses")
+    except ValueError as exc:
+        raise KrabError("invalid inbox capacity warning session") from exc
+    open_items = _integer(
+        warning["open_items"], minimum=80, label="inbox capacity warning count"
+    )
+    limit = _integer(warning["limit"], minimum=1, label="inbox capacity warning limit")
+    remaining = _integer(
+        warning["remaining_capacity"],
+        minimum=0,
+        label="inbox capacity warning remainder",
+    )
+    if limit != 100 or open_items > limit or remaining != limit - open_items:
+        raise KrabError("invalid inbox capacity warning bounds")
+    return InboxCapacityWarning(
+        session_id=session_id,
+        creator=_user_ref(warning["creator"], "inbox capacity warning creator"),
+        open_items=open_items,
+        limit=limit,
+        remaining_capacity=remaining,
     )
 
 
@@ -1182,15 +1240,26 @@ class KrabClient:
             fields={"trusted_metadata", "events"},
             label="inbox response",
         )
+        metadata_fields = {
+            "project_key",
+            "after",
+            "next_cursor",
+            "acked_through",
+            "unread",
+        }
+        raw_metadata = payload["trusted_metadata"]
+        capacity_fields = {"capacity_warnings", "capacity_warnings_truncated"}
+        present_capacity_fields = (
+            capacity_fields.intersection(raw_metadata)
+            if isinstance(raw_metadata, dict)
+            else set()
+        )
+        if present_capacity_fields and present_capacity_fields != capacity_fields:
+            raise KrabError("invalid inbox capacity warning metadata")
+        metadata_fields.update(present_capacity_fields)
         metadata = _exact_object(
-            payload["trusted_metadata"],
-            fields={
-                "project_key",
-                "after",
-                "next_cursor",
-                "acked_through",
-                "unread",
-            },
+            raw_metadata,
+            fields=metadata_fields,
             label="inbox metadata",
         )
         if metadata["project_key"] != key:
@@ -1220,6 +1289,21 @@ class KrabClient:
         expected_cursor = events[-1].event_seq if events else response_after
         if next_cursor != expected_cursor:
             raise KrabError("inbox next cursor does not match its events")
+        warnings: tuple[InboxCapacityWarning, ...] = ()
+        warnings_truncated = False
+        if present_capacity_fields:
+            warning_values = metadata["capacity_warnings"]
+            if not isinstance(warning_values, list) or len(warning_values) > 100:
+                raise KrabError("invalid inbox capacity warning list")
+            warnings = tuple(_inbox_capacity_warning(value) for value in warning_values)
+            if len(
+                {(warning.session_id, warning.creator.user_id) for warning in warnings}
+            ) != len(warnings):
+                raise KrabError("inbox capacity warnings contain duplicate routes")
+            raw_truncated = metadata["capacity_warnings_truncated"]
+            if not isinstance(raw_truncated, bool):
+                raise KrabError("invalid inbox capacity warning truncation")
+            warnings_truncated = raw_truncated
         return InboxPage(
             project_key=key,
             after=response_after,
@@ -1227,6 +1311,8 @@ class KrabClient:
             acked_through=acked_through,
             unread=unread,
             events=events,
+            capacity_warnings=warnings,
+            capacity_warnings_truncated=warnings_truncated,
         )
 
     def ack_inbox(
@@ -1337,6 +1423,141 @@ class KrabClient:
             raise KrabError("work-claim response contains duplicate claims")
         return WorkClaimPage(project_key=key, kind=kind, claims=claims)
 
+    def submit_work_claim(
+        self,
+        project_key: str,
+        claim_id: str,
+        *,
+        kind: str,
+        session_id: str,
+        recipient_handle: str,
+        expected_version: int,
+        body: str,
+        idempotency_key: str,
+    ) -> WorkClaimReviewResult:
+        key, claim, session = self._claim_review_scope(
+            project_key,
+            claim_id,
+            kind=kind,
+            session_id=session_id,
+            expected_version=expected_version,
+        )
+        recipient = _handle(recipient_handle)
+        request_body = _text(
+            body, label="claim submission body", max_bytes=MAX_BODY_BYTES
+        )
+        if not request_body:
+            raise KrabError("invalid claim submission body")
+        response = self._request(
+            "/v1/projects/"
+            + quote(key, safe="")
+            + "/"
+            + WORK_CLAIM_PATHS[kind]
+            + "/"
+            + quote(claim, safe="")
+            + "/submit",
+            method="POST",
+            payload={
+                "to": recipient,
+                "session_id": session,
+                "expected_version": expected_version,
+                "body": request_body,
+            },
+            idempotency_key=_idempotency_key(idempotency_key),
+        )
+        return self._work_claim_review_result(
+            response,
+            expected_action="submitted",
+            project_key=key,
+            kind=kind,
+            claim_id=claim,
+            session_id=session,
+            expected_version=expected_version,
+            body=request_body,
+            recipient_handle=recipient,
+        )
+
+    def review_work_claim(
+        self,
+        project_key: str,
+        claim_id: str,
+        *,
+        kind: str,
+        session_id: str,
+        action: str,
+        expected_version: int,
+        body: str,
+        idempotency_key: str,
+    ) -> WorkClaimReviewResult:
+        key, claim, session = self._claim_review_scope(
+            project_key,
+            claim_id,
+            kind=kind,
+            session_id=session_id,
+            expected_version=expected_version,
+        )
+        if not isinstance(action, str) or action not in {
+            "changes_requested",
+            "approved",
+        }:
+            raise KrabError("invalid claim review action")
+        request_body = _text(body, label="claim review body", max_bytes=MAX_BODY_BYTES)
+        if not request_body:
+            raise KrabError("invalid claim review body")
+        response = self._request(
+            "/v1/projects/"
+            + quote(key, safe="")
+            + "/"
+            + WORK_CLAIM_PATHS[kind]
+            + "/"
+            + quote(claim, safe="")
+            + "/review",
+            method="POST",
+            payload={
+                "action": action,
+                "session_id": session,
+                "expected_version": expected_version,
+                "body": request_body,
+            },
+            idempotency_key=_idempotency_key(idempotency_key),
+        )
+        return self._work_claim_review_result(
+            response,
+            expected_action=action,
+            project_key=key,
+            kind=kind,
+            claim_id=claim,
+            session_id=session,
+            expected_version=expected_version,
+            body=request_body,
+            recipient_handle=None,
+        )
+
+    @staticmethod
+    def _claim_review_scope(
+        project_key: str,
+        claim_id: str,
+        *,
+        kind: str,
+        session_id: str,
+        expected_version: int,
+    ) -> tuple[str, str, str]:
+        try:
+            key = validate_project_key(project_key)
+            claim = validate_krab_id(claim_id, "clm")
+            session = validate_krab_id(session_id, "ses")
+        except ValueError as exc:
+            raise KrabError(str(exc)) from exc
+        if not isinstance(kind, str) or kind not in WORK_CLAIM_KINDS:
+            raise KrabError("invalid work-claim kind")
+        if (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 1
+        ):
+            raise KrabError("expected version must be a positive integer")
+        return key, claim, session
+
     @staticmethod
     def _work_claim(value: object, project_key: str, kind: str) -> WorkClaim:
         item = _exact_object(
@@ -1404,6 +1625,106 @@ class KrabClient:
             ),
         )
 
+    @classmethod
+    def _work_claim_review_result(
+        cls,
+        value: object,
+        *,
+        expected_action: str,
+        project_key: str,
+        kind: str,
+        claim_id: str,
+        session_id: str,
+        expected_version: int,
+        body: str,
+        recipient_handle: str | None,
+    ) -> WorkClaimReviewResult:
+        response = _exact_object(
+            value,
+            fields={"trusted_metadata", "claim", "notification"},
+            label="work-claim review response",
+        )
+        metadata = _exact_object(
+            response["trusted_metadata"],
+            fields={
+                "action",
+                "review_round",
+                "notification_item_id",
+                "notification_event_seq",
+            },
+            label="work-claim review metadata",
+        )
+        if metadata["action"] != expected_action:
+            raise KrabError("work-claim review action does not match the request")
+        review_round = _integer(
+            metadata["review_round"], minimum=1, label="work-claim review round"
+        )
+        try:
+            notification_item_id = validate_krab_id(
+                metadata["notification_item_id"], "itm"
+            )
+        except ValueError as exc:
+            raise KrabError("invalid work-claim review notification ID") from exc
+        notification_event_seq = _integer(
+            metadata["notification_event_seq"],
+            minimum=1,
+            label="work-claim review notification event sequence",
+        )
+        claim = cls._work_claim(response["claim"], project_key, kind)
+        if claim.claim_id != claim_id:
+            raise KrabError(
+                "work-claim review response claim does not match the request"
+            )
+        expected_status = {
+            "submitted": "under_review",
+            "changes_requested": "active",
+            "approved": "done",
+        }[expected_action]
+        if claim.status != expected_status:
+            raise KrabError("work-claim review response status is inconsistent")
+        if claim.version != expected_version + 1:
+            raise KrabError("work-claim review response version is inconsistent")
+        if claim.review_round != review_round:
+            raise KrabError("work-claim review response round is inconsistent")
+        notification = _session_item(
+            response["notification"],
+            project_key=project_key,
+            session_id=session_id,
+            item_id=notification_item_id,
+            created=True,
+        )
+        if notification.event_seq != notification_event_seq:
+            raise KrabError("work-claim review notification event is inconsistent")
+        if notification.status != "open.pending" or notification.version != 1:
+            raise KrabError("work-claim review notification state is inconsistent")
+        if notification.completion_policy != "receipt":
+            raise KrabError("work-claim review notification is not a receipt")
+        if (
+            not notification.reply_binding_present
+            or notification.in_reply_to_item_id is not None
+        ):
+            raise KrabError("work-claim review notification reply binding is invalid")
+        expected_ref = WorkClaimRef(claim.claim_id, claim.kind, claim.external_id)
+        if notification.work_claim != expected_ref:
+            raise KrabError("work-claim review notification claim link is inconsistent")
+        if notification.untrusted_body != body:
+            raise KrabError("work-claim review notification body is inconsistent")
+        if expected_action == "submitted":
+            if claim.assignee != notification.creator:
+                raise KrabError("work-claim submission creator is not the assignee")
+            if notification.recipient.handle != recipient_handle:
+                raise KrabError("work-claim submission recipient is inconsistent")
+        elif claim.assignee != notification.recipient:
+            raise KrabError("work-claim verdict recipient is not the assignee")
+        return WorkClaimReviewResult(
+            action=expected_action,
+            review_round=review_round,
+            notification_item_id=notification_item_id,
+            notification_event_seq=notification_event_seq,
+            claim=claim,
+            notification=notification,
+        )
+
     def create_session_item(
         self,
         project_key: str,
@@ -1416,7 +1737,6 @@ class KrabClient:
         claim_id: str | None = None,
         completion_policy: str = "workflow",
         in_reply_to_item_id: str | None = None,
-        include_reply_binding: bool = False,
     ) -> SessionItem:
         try:
             key = validate_project_key(project_key)
@@ -1438,8 +1758,6 @@ class KrabClient:
             or completion_policy not in COMPLETION_POLICIES
         ):
             raise KrabError("invalid completion policy")
-        if not isinstance(include_reply_binding, bool):
-            raise KrabError("include_reply_binding must be a boolean")
         request: dict[str, Any] = {
             "to": recipient,
             "title": request_title,
@@ -1457,8 +1775,6 @@ class KrabClient:
                 )
             except ValueError as exc:
                 raise KrabError(str(exc)) from exc
-        elif include_reply_binding:
-            request["in_reply_to_item_id"] = None
         if completion_policy != "workflow":
             request["completion_policy"] = completion_policy
         response = self._request(

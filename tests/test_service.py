@@ -25,6 +25,7 @@ from magic_glass_box.krab import (
     KrabIdentity,
     KrabProject,
     KrabSession,
+    KrabUserRef,
     SessionCloseReceipt,
     WorkClaimPage,
 )
@@ -585,7 +586,6 @@ class ControlPlaneTests(unittest.TestCase):
             claim_id=None,
             completion_policy="workflow",
             in_reply_to_item_id="itm_" + "4" * 32,
-            include_reply_binding=True,
         )
         page = self.control.krab_work_claims(
             project_key="box-project",
@@ -632,6 +632,88 @@ class ControlPlaneTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(KrabError, "required reply binding"):
             self.control.krab_inbox(project_key="box-project", **auth)
+
+    def test_selected_contract_nine_gates_atomic_claim_review_surfaces(self) -> None:
+        self.control.add_krab_identity(
+            instance_name="Local Krab", credential_path=self.token_path
+        )
+        auth = {
+            "instance_name": "Local Krab",
+            "krab_handle": "agent_one",
+            "project_key": "box-project",
+            "claim_id": "clm_" + "3" * 32,
+            "kind": "issue",
+            "session_id": "ses_" + "4" * 32,
+            "expected_version": 3,
+            "body": "Review evidence",
+            "idempotency_key": "mgb.claim:atomic-1234",
+        }
+        self.control.select_krab_schema_contract(
+            "Local Krab", schema_contract=8, expected_version=1
+        )
+        with self.assertRaisesRegex(ConflictError, "contract 9"):
+            self.control.submit_krab_work_claim(
+                recipient_handle="reviewer",
+                **auth,
+            )
+        with self.assertRaisesRegex(ConflictError, "contract 9"):
+            self.control.review_krab_work_claim(
+                action="approved",
+                **auth,
+            )
+
+        self.control.select_krab_schema_contract(
+            "Local Krab", schema_contract=9, expected_version=2
+        )
+        client = FakeKrabClient(self.identity, (self.project,))
+        result = SimpleNamespace(
+            notification=SimpleNamespace(
+                creator=KrabUserRef(USER_ID, "agent_one"),
+                reply_binding_present=True,
+            )
+        )
+        client.submit_work_claim = mock.Mock(return_value=result)  # type: ignore[attr-defined]
+        client.review_work_claim = mock.Mock(return_value=result)  # type: ignore[attr-defined]
+        self.control.client_factory = lambda _url, _token: client
+
+        submitted = self.control.submit_krab_work_claim(
+            recipient_handle="reviewer",
+            **auth,
+        )
+        self.assertIs(submitted, result)
+        client.submit_work_claim.assert_called_once_with(
+            "box-project",
+            "clm_" + "3" * 32,
+            kind="issue",
+            session_id="ses_" + "4" * 32,
+            recipient_handle="reviewer",
+            expected_version=3,
+            body="Review evidence",
+            idempotency_key="mgb.claim:atomic-1234",
+        )
+
+        reviewed = self.control.review_krab_work_claim(
+            action="approved",
+            **auth,
+        )
+        self.assertIs(reviewed, result)
+        client.review_work_claim.assert_called_once_with(
+            "box-project",
+            "clm_" + "3" * 32,
+            kind="issue",
+            session_id="ses_" + "4" * 32,
+            action="approved",
+            expected_version=3,
+            body="Review evidence",
+            idempotency_key="mgb.claim:atomic-1234",
+        )
+
+        result.notification.creator = KrabUserRef("usr_" + "9" * 32, "other_actor")
+        with self.assertRaisesRegex(KrabError, "unexpected creator"):
+            self.control.submit_krab_work_claim(
+                recipient_handle="reviewer",
+                **auth,
+            )
 
     def test_work_item_lifecycle_resolves_operator_handles(self) -> None:
         database = mock.Mock()
