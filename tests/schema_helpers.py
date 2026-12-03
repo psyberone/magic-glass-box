@@ -4,6 +4,33 @@ import sqlite3
 
 
 def downgrade_workflow_policy_activation(connection: sqlite3.Connection) -> None:
+    work_planning = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' "
+        "AND name = 'work_planning_selections'"
+    ).fetchone()
+    if work_planning is not None:
+        connection.executescript(
+            """
+            DROP TRIGGER IF EXISTS work_planning_event_immutable_delete;
+            DROP TRIGGER IF EXISTS work_planning_event_immutable_update;
+            DROP TRIGGER IF EXISTS work_plan_disposition_immutable_delete;
+            DROP TRIGGER IF EXISTS work_plan_disposition_immutable_update;
+            DROP TRIGGER IF EXISTS work_plan_immutable_delete;
+            DROP TRIGGER IF EXISTS work_plan_immutable_update;
+            DROP TRIGGER IF EXISTS work_readiness_immutable_delete;
+            DROP TRIGGER IF EXISTS work_readiness_immutable_update;
+            DROP TRIGGER IF EXISTS work_planning_selection_no_delete;
+            DROP TRIGGER IF EXISTS work_planning_selection_identity_immutable;
+            DROP TRIGGER IF EXISTS work_planning_authority_immutable_delete;
+            DROP TRIGGER IF EXISTS work_planning_authority_immutable_update;
+            DROP TABLE IF EXISTS work_planning_events;
+            DROP TABLE IF EXISTS work_plan_dispositions;
+            DROP TABLE IF EXISTS work_plans;
+            DROP TABLE IF EXISTS work_readiness_assessments;
+            DROP TABLE IF EXISTS work_planning_selections;
+            DROP TABLE IF EXISTS work_planning_authority_versions;
+            """
+        )
     worker_storage = connection.execute(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' "
         "AND name = 'worker_storage_pools'"

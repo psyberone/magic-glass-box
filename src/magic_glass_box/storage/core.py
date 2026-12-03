@@ -540,6 +540,23 @@ class DatabaseCore:
                 ),
                 ("interactions", "SELECT COUNT(*) FROM interactions"),
                 ("work_items", "SELECT COUNT(*) FROM work_items"),
+                (
+                    "work_planning_authority_versions",
+                    "SELECT COUNT(*) FROM work_planning_authority_versions",
+                ),
+                (
+                    "work_planning_selections",
+                    "SELECT COUNT(*) FROM work_planning_selections",
+                ),
+                (
+                    "work_readiness_assessments",
+                    "SELECT COUNT(*) FROM work_readiness_assessments",
+                ),
+                ("work_plans", "SELECT COUNT(*) FROM work_plans"),
+                (
+                    "work_plan_dispositions",
+                    "SELECT COUNT(*) FROM work_plan_dispositions",
+                ),
                 ("work_threads", "SELECT COUNT(*) FROM work_threads"),
                 (
                     "work_thread_events",

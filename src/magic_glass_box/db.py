@@ -79,6 +79,7 @@ from .storage.schema import (
     SCHEMA_V53,
     SCHEMA_V54,
     SCHEMA_V55,
+    SCHEMA_V56,
     SCHEMA_VERSION,
     SERVICE_RESOURCE_SCHEMA,
     SERVICE_SIDECAR_SCHEMA,
@@ -88,6 +89,7 @@ from .storage.schema import (
     WORK_INTAKE_SCHEMA,
     WORK_ITEM_SCHEMA,
     WORK_MEMORY_SCHEMA,
+    WORK_PLANNING_SCHEMA,
     WORK_THREAD_LIFECYCLE_SCHEMA,
     WORKER_STORAGE_SCHEMA,
     WORKFLOW_CLOSEOUT_SCHEMA,
@@ -107,6 +109,7 @@ from .storage.service_sidecars import ServiceSidecarStorage
 from .storage.supervision import SupervisionStorage
 from .storage.work import WorkStorage
 from .storage.work_items import WorkItemStorage
+from .storage.work_planning import WorkPlanningStorage
 from .storage.worker_storage import WorkerStorage
 from .storage.workflow_policies import WorkflowPolicyStorage
 from .storage.workflows import WorkflowStorage
@@ -171,6 +174,7 @@ __all__ = [
     "SCHEMA_V53",
     "SCHEMA_V54",
     "SCHEMA_V55",
+    "SCHEMA_V56",
     "SCHEMA_V1",
     "SCHEMA_VERSION",
     "SERVICE_RESOURCE_SCHEMA",
@@ -182,6 +186,7 @@ __all__ = [
     "WORK_ITEM_SCHEMA",
     "WORK_INTAKE_SCHEMA",
     "WORK_MEMORY_SCHEMA",
+    "WORK_PLANNING_SCHEMA",
     "WORK_THREAD_LIFECYCLE_SCHEMA",
     "WORKFLOW_DIRECTOR_SCHEMA",
     "WORKFLOW_LANDING_CHAIN_SCHEMA",
@@ -202,6 +207,7 @@ __all__ = [
 
 class Database(
     WorkerStorage,
+    WorkPlanningStorage,
     AdvisoryStorage,
     DiscoveryStorage,
     WorkflowPolicyStorage,

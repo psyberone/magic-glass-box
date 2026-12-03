@@ -703,7 +703,7 @@ class WorkItemServiceImportTests(unittest.TestCase):
             )
 
     def test_schema_forty_three_retains_an_immutable_import_ledger(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 56)
+        self.assertEqual(SCHEMA_VERSION, 57)
         operation = self.complete_get()
         imported = self.database.import_work_item_from_service_operation(
             project_key="demo-project",

@@ -3774,7 +3774,58 @@ unenforced-storage acknowledgement does not complete M19 either.
 
 ## Milestone 20: work readiness and human-approved plans
 
-**Status: next planned workflow-authority slice after completed M19**
+**Status: M20A complete; M20B is the next planned checkpoint**
+
+M20 is implemented and reviewed as four honest checkpoints. Later checkpoints
+consume the authority established by earlier ones; they do not widen an earlier
+checkpoint after it has been accepted:
+
+- **M20A — durable planning authority kernel:** add the project-local selector
+  and plan-disposition authorities, immutable selection/readiness/plan/
+  disposition records, exact work-item/context/source/environment/profile pins,
+  optimistic versions, bounded typed artifacts, and stale, duplicate, and
+  self-approval rejection. This checkpoint records authority but does not start
+  an agent or an implementation workflow.
+- **M20B — pinned planner execution:** add the read-only planning prescription,
+  gateway submissions, restart-safe director, incomplete-work return path, and
+  same-role planning correction loop. Planner runs must author the M20A records
+  through exact run and attempt provenance; transcripts are never authority.
+- **M20C — producer admission and provenance:** require the current approved
+  plan before the implementation director can create its initial producer,
+  invalidate admission when any material pin changes, and carry the plan
+  identity through candidate, review, validation, closeout, and audit records.
+- **M20D — operator surface and live exit proof:** expose the bounded CLI and
+  control-room read/actions, prove reconstruction across restarts, and execute
+  the deliberately incomplete-item, changes-requested, approval, and producer
+  admission scenario in the milestone exit below.
+
+Each checkpoint receives its own RED-first happy/sad-path tests, internal
+review, coverage check, and focused mutation pass. M20A may introduce durable
+records and local authority grants, but it must not make a generic workflow
+engine or make a work-log `plan` entry authoritative.
+
+M20A completed on 2026-12-02. Schema 57 now records versioned project-local
+selection and disposition authority, exact immutable selection pins, bounded
+typed readiness/plan/disposition documents, exact live planner run-and-attempt
+provenance, optimistic state transitions, the planning correction loop, stale
+approval projection, and an append-only event chain. The kernel reconstructs
+the current authorized state after restart and rejects stale inputs, duplicate
+or wrong-plan dispositions, unauthorized actors, and planner self-approval. It
+does not launch a planner or producer, expose an operator surface, or admit an
+implementation workflow; those remain M20B-M20D work. The final serial gate
+passed 1,898 tests in 521 seconds at 87% branch-aware coverage overall, with 89%
+for the new planning storage and 97% for its domain contracts.
+
+Survivor-driven focused mutation killed 170/200 contract mutants (85%), all
+400 behavior-changing selection/authority mutants, 141/154 staleness and
+provenance mutants (91.56%), and 79/80 disposition-authority mutants (98.75%).
+The classified survivors are diagnostic-only labels, SQL case-only
+equivalents, or branches that require violating the trusted schema/transaction
+invariants. In particular, the sole disposition survivor assumes a `planned`
+selection can exist without the plan inserted in the same committed
+transaction. M20A therefore preserves the accepted boundary: validate
+untrusted inputs at admission, then trust MGB's private control-plane state
+rather than manufacturing corrupt-database tests.
 
 Extend the fixed implementation prescription with an explicit pre-build
 boundary. An authorized human or agent may select a work item for consideration,
