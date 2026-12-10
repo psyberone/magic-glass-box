@@ -25,7 +25,11 @@ from ..work_planning import (
     WorkReadinessAssessment,
     WorkReadinessVerdict,
 )
-from ..workflows import IMPLEMENTATION_TEMPLATE_ID, IMPLEMENTATION_TEMPLATE_REVISION
+from ..workflows import (
+    IMPLEMENTATION_TEMPLATE_ID,
+    IMPLEMENTATION_TEMPLATE_REVISION,
+    WorkflowConfigurationSpec,
+)
 from .errors import (
     ConcurrentUpdateError,
     ConflictError,
@@ -34,6 +38,7 @@ from .errors import (
 )
 
 OBJECT_REVISION_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+MAX_WORK_PLANNING_SELECTIONS = 100
 
 
 class WorkPlanningStorage:
@@ -512,6 +517,25 @@ class WorkPlanningStorage:
                         request=request,
                     )
                     selection_sha256 = content_sha256(canonical_json(content))
+                    existing_exact = connection.execute(
+                        "SELECT id FROM work_planning_selections WHERE "
+                        "work_item_version_id = ? AND context_version_id = ? "
+                        "AND source_revision = ? AND planner_profile_version_id = ? "
+                        "AND configuration_version_id = ? AND thread_generation = ?",
+                        (
+                            item["work_item_version_id"],
+                            project["context_version_id"],
+                            source_revision,
+                            planner["profile_version_id"],
+                            configuration["configuration_version_id"],
+                            item["generation"],
+                        ),
+                    ).fetchone()
+                    if existing_exact is not None:
+                        raise ConflictError(
+                            "work-planning selection already exists: "
+                            f"{existing_exact['id']}"
+                        )
                     connection.execute(
                         "INSERT INTO work_planning_selections "
                         "(id, project_id, work_item_id, work_item_version_id, "
@@ -591,6 +615,22 @@ class WorkPlanningStorage:
         return spec
 
     @staticmethod
+    def _planning_configuration_spec(
+        connection: sqlite3.Connection, configuration_version_id: str
+    ) -> WorkflowConfigurationSpec:
+        row = connection.execute(
+            "SELECT spec_json FROM workflow_configuration_versions WHERE id = ?",
+            (configuration_version_id,),
+        ).fetchone()
+        if row is None:
+            raise StorageError("stored planning configuration is missing")
+        try:
+            spec = WorkflowConfigurationSpec.from_mapping(json.loads(row["spec_json"]))
+        except (json.JSONDecodeError, TypeError, ValidationError) as exc:
+            raise StorageError("stored planning configuration is invalid") from exc
+        return spec
+
+    @staticmethod
     def _planning_selection_row(
         connection: sqlite3.Connection, selection_id: str
     ) -> sqlite3.Row:
@@ -663,6 +703,17 @@ class WorkPlanningStorage:
             or thread["state"] != "active"
         ):
             reasons.append("work_thread")
+        latest_selection = connection.execute(
+            "SELECT candidate.id FROM work_planning_selections candidate "
+            "JOIN work_planning_events selected_event "
+            "ON selected_event.selection_id = candidate.id "
+            "AND selected_event.kind = 'work_planning.selected' "
+            "WHERE candidate.work_item_id = ? AND candidate.work_thread_id = ? "
+            "ORDER BY selected_event.id DESC LIMIT 1",
+            (selection["work_item_id"], selection["work_thread_id"]),
+        ).fetchone()
+        if latest_selection is not None and latest_selection["id"] != selection["id"]:
+            reasons.append("superseded_selection")
         planner = connection.execute(
             "SELECT profile.active, version.id FROM agent_profile_versions pinned "
             "JOIN agent_profiles profile ON profile.id = pinned.profile_id "
@@ -701,6 +752,7 @@ class WorkPlanningStorage:
             "project_context": "project context changed",
             "work_item": "work item version changed",
             "work_thread": "work thread generation or state changed",
+            "superseded_selection": "work-planning selection was superseded",
             "planner_profile": "planner profile changed",
             "implementation_configuration": ("implementation configuration changed"),
         }
@@ -918,6 +970,7 @@ class WorkPlanningStorage:
         *,
         sequence: int,
         readiness: sqlite3.Row,
+        responds_to: Mapping[str, Any] | None,
         plan: WorkPlan,
         author_run_id: str,
         author_attempt_id: str,
@@ -934,6 +987,7 @@ class WorkPlanningStorage:
                 "planner_profile_version_id": selection["planner_profile_version_id"],
             },
             "sequence": sequence,
+            "responds_to": None if responds_to is None else dict(responds_to),
             "readiness": {
                 "id": readiness["id"],
                 "content_sha256": readiness["content_sha256"],
@@ -997,7 +1051,10 @@ class WorkPlanningStorage:
                 if readiness is None or readiness["verdict"] != "work_ready":
                     raise ConflictError("work plan requires a work_ready assessment")
                 previous = connection.execute(
-                    "SELECT plan.id, disposition.decision "
+                    "SELECT plan.id, plan.content_sha256 AS plan_sha256, "
+                    "disposition.id AS disposition_id, "
+                    "disposition.content_sha256 AS disposition_sha256, "
+                    "disposition.decision "
                     "FROM work_plans plan LEFT JOIN work_plan_dispositions disposition "
                     "ON disposition.plan_id = plan.id "
                     "WHERE plan.selection_id = ? "
@@ -1005,7 +1062,9 @@ class WorkPlanningStorage:
                     (selection_id,),
                 ).fetchone()
                 if selection["state"] == "changes_requested" and (
-                    previous is None or previous["decision"] != "changes_requested"
+                    previous is None
+                    or previous["decision"] != "changes_requested"
+                    or previous["disposition_id"] is None
                 ):
                     raise StorageError(
                         "changes-requested selection lacks its exact disposition"
@@ -1019,10 +1078,26 @@ class WorkPlanningStorage:
                         (selection_id,),
                     ).fetchone()[0]
                 )
+                configuration = self._planning_configuration_spec(
+                    connection, selection["configuration_version_id"]
+                )
+                if sequence > configuration.max_correction_rounds + 1:
+                    raise ConflictError("work-plan correction limit reached")
+                responds_to = (
+                    None
+                    if previous is None
+                    else {
+                        "plan_id": previous["id"],
+                        "plan_sha256": previous["plan_sha256"],
+                        "disposition_id": previous["disposition_id"],
+                        "disposition_sha256": previous["disposition_sha256"],
+                    }
+                )
                 document = self._plan_content(
                     selection,
                     sequence=sequence,
                     readiness=readiness,
+                    responds_to=responds_to,
                     plan=plan,
                     author_run_id=author_run_id,
                     author_attempt_id=author_attempt_id,
@@ -1321,6 +1396,9 @@ class WorkPlanningStorage:
         try:
             document = json.loads(row["plan_json"])
             plan = document["plan"]
+            responds_to = document.get("responds_to")
+            if responds_to is not None and not isinstance(responds_to, dict):
+                raise TypeError
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
             raise StorageError("stored work plan is invalid") from exc
         return {
@@ -1331,6 +1409,7 @@ class WorkPlanningStorage:
             "readiness_assessment_id": row["readiness_assessment_id"],
             "content_sha256": row["content_sha256"],
             "plan": plan,
+            "responds_to": responds_to,
             "author_run_id": row["author_run_id"],
             "author_attempt_id": row["author_attempt_id"],
             "created_at": row["created_at"],
@@ -1482,9 +1561,21 @@ class WorkPlanningStorage:
         }
 
     def list_work_planning_selections(
-        self, project_key: str, *, state: str | None = None
+        self,
+        project_key: str,
+        *,
+        state: str | None = None,
+        limit: int = MAX_WORK_PLANNING_SELECTIONS,
     ) -> list[dict[str, Any]]:
         project_key = validate_project_key(project_key)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_WORK_PLANNING_SELECTIONS
+        ):
+            raise ValidationError(
+                f"limit must be between 1 and {MAX_WORK_PLANNING_SELECTIONS} selections"
+            )
         valid_states = {
             "selected",
             "needs_refinement",
@@ -1505,14 +1596,15 @@ class WorkPlanningStorage:
             if state is None:
                 rows = connection.execute(
                     "SELECT id FROM work_planning_selections "
-                    "WHERE project_id = ? ORDER BY created_at, id",
-                    (project["id"],),
+                    "WHERE project_id = ? ORDER BY created_at, id LIMIT ?",
+                    (project["id"], limit),
                 ).fetchall()
             else:
                 rows = connection.execute(
                     "SELECT id FROM work_planning_selections "
-                    "WHERE project_id = ? AND state = ? ORDER BY created_at, id",
-                    (project["id"], state),
+                    "WHERE project_id = ? AND state = ? ORDER BY created_at, id "
+                    "LIMIT ?",
+                    (project["id"], state, limit),
                 ).fetchall()
             return [
                 self._planning_selection_record(

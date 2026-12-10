@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "scripts" / "check_mutation_score.py"
 MAKEFILE = ROOT / "Makefile"
 MUTMUT_RUNNER = ROOT / "scripts" / "run_mutmut.py"
+QUALITY_WORKFLOW = ROOT / ".github" / "workflows" / "quality.yml"
 PYPROJECT = ROOT / "pyproject.toml"
 PANOPTICON = ROOT / "panopticon.yml"
 DEVELOPMENT_LOCK = ROOT / "requirements-development.lock"
@@ -111,6 +113,24 @@ class MutationScoreGateTests(unittest.TestCase):
             makefile,
         )
         self.assertIn("\n\t$(MUTMUT) export-cicd-stats", makefile)
+        self.assertIn("MGB_MUTMUT_ONLY=", makefile)
+        self.assertIn("src/magic_glass_box/work_planning.py", makefile)
+        self.assertIn("src/magic_glass_box/storage/work_planning.py", makefile)
+
+    def test_github_quality_workflow_uses_the_locked_toolchain_and_make_gate(
+        self,
+    ) -> None:
+        workflow = QUALITY_WORKFLOW.read_text(encoding="utf-8")
+
+        self.assertIn("pull_request:", workflow)
+        self.assertIn("branches:\n      - main", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("cache-dependency-path: requirements-development.lock", workflow)
+        self.assertIn(
+            "python -m pip install --require-hashes -r requirements-development.lock",
+            workflow,
+        )
+        self.assertIn("make quality PYTHON=python", workflow)
 
     def test_mutmut_runner_pins_pyjwt_crypto_before_entering_mutmut(self) -> None:
         spec = importlib.util.spec_from_file_location("mgb_run_mutmut", MUTMUT_RUNNER)
@@ -128,11 +148,72 @@ class MutationScoreGateTests(unittest.TestCase):
                 "_pin_pyjwt_crypto",
                 side_effect=lambda: events.append("pin"),
             ),
+            mock.patch.object(
+                runner,
+                "_apply_only_mutate_scope",
+                side_effect=lambda: events.append("scope"),
+            ),
             mock.patch.dict(sys.modules, {"mutmut.__main__": fake_main}),
         ):
             runner.main()
 
-        self.assertEqual(events, ["pin", "cli"])
+        self.assertEqual(events, ["pin", "scope", "cli"])
+
+    def test_mutmut_runner_applies_an_explicit_generation_scope(self) -> None:
+        spec = importlib.util.spec_from_file_location("mgb_run_mutmut", MUTMUT_RUNNER)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        configuration = types.SimpleNamespace(only_mutate=[])
+        fake_configuration = types.ModuleType("mutmut.configuration")
+        fake_configuration.config = lambda: configuration
+        scope = os.pathsep.join(
+            (
+                "src/magic_glass_box/work_planning.py",
+                "src/magic_glass_box/storage/work_planning.py",
+            )
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MGB_MUTMUT_ONLY": scope},
+            ),
+            mock.patch.dict(
+                sys.modules,
+                {"mutmut.configuration": fake_configuration},
+            ),
+        ):
+            runner._apply_only_mutate_scope()
+
+        self.assertEqual(
+            configuration.only_mutate,
+            [
+                "src/magic_glass_box/work_planning.py",
+                "src/magic_glass_box/storage/work_planning.py",
+            ],
+        )
+
+    def test_mutmut_runner_rejects_an_empty_or_escaping_generation_scope(
+        self,
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("mgb_run_mutmut", MUTMUT_RUNNER)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+
+        for scope in ("", "/outside.py", "src/../outside.py", "README.md"):
+            with (
+                self.subTest(scope=scope),
+                mock.patch.dict(
+                    os.environ,
+                    {"MGB_MUTMUT_ONLY": scope},
+                ),
+                self.assertRaisesRegex(RuntimeError, "MGB_MUTMUT_ONLY"),
+            ):
+                runner._apply_only_mutate_scope()
 
     def test_development_toolchain_excludes_the_vulnerable_pytest_range(
         self,
@@ -152,6 +233,7 @@ class MutationScoreGateTests(unittest.TestCase):
             [r"^\s*(?:field|subject|help|description|prog)\s*="],
         )
         copied = configuration["tool"]["mutmut"]["also_copy"]
+        self.assertIn(".github/", copied)
         self.assertIn(".dockerignore", copied)
         self.assertIn("docs/", copied)
 

@@ -4,7 +4,9 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 from magic_glass_box.db import (
     SCHEMA_V56,
@@ -24,6 +26,7 @@ from magic_glass_box.domain import (
 )
 from magic_glass_box.krab import KrabIdentity
 from magic_glass_box.work_planning import (
+    MAX_WORK_PLAN_BYTES,
     WorkPlan,
     WorkPlanDisposition,
     WorkReadinessAssessment,
@@ -63,16 +66,45 @@ def plan(*, revision: int = 1) -> WorkPlan:
             "scope": [f"Implement the bounded health contract, revision {revision}."],
             "exclusions": ["Do not add forge synchronization."],
             "intended_changes": ["Add the command and its documented JSON schema."],
+            "affected_components": ["The bounded health CLI and schema catalog."],
             "red_tests": ["First prove the missing command fails its contract test."],
             "happy_path_checks": ["Probe a healthy loopback daemon."],
             "sad_path_checks": ["Reject an oversized health response."],
+            "required_evidence": ["Focused tests and a live loopback probe."],
             "dependencies": [],
+            "sequencing": ["Publish the schema before exposing JSON output."],
             "risks": ["A probe could accidentally be described as readiness."],
             "assumptions": ["The existing health endpoint remains loopback-only."],
             "unresolved_questions": [],
             "external_effects": [],
         }
     )
+
+
+class _FailAfterStatement:
+    def __init__(self, connection: sqlite3.Connection, fragment: str):
+        self._connection = connection
+        self._fragment = fragment
+        self._failed = False
+
+    def execute(self, statement: str, parameters: object = ()) -> sqlite3.Cursor:
+        cursor = self._connection.execute(statement, parameters)
+        if not self._failed and self._fragment in statement:
+            self._failed = True
+            raise RuntimeError(f"injected failure after {self._fragment}")
+        return cursor
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._connection, name)
+
+
+@contextmanager
+def fail_after_statement(database: Database, fragment: str) -> object:
+    connection = database.connect()
+    try:
+        yield _FailAfterStatement(connection, fragment)
+    finally:
+        connection.close()
 
 
 def disposition(decision: str = "approved") -> WorkPlanDisposition:
@@ -155,9 +187,12 @@ class WorkPlanningContractTests(unittest.TestCase):
         for field in (
             "scope",
             "intended_changes",
+            "affected_components",
             "red_tests",
             "happy_path_checks",
             "sad_path_checks",
+            "required_evidence",
+            "sequencing",
         ):
             with (
                 self.subTest(field=field),
@@ -228,6 +263,34 @@ class WorkPlanningContractTests(unittest.TestCase):
                 self.assertRaisesRegex(ValidationError, message),
             ):
                 WorkPlanDisposition.from_mapping(document)
+
+    def test_plan_contract_enforces_the_exact_utf8_byte_ceiling(self) -> None:
+        value = plan().to_dict()
+        value["external_effects"] = [f"{index:02d}" + "x" * 4094 for index in range(15)]
+        with_empty_tail = {
+            **value,
+            "external_effects": [*value["external_effects"], ""],
+        }
+        remaining = MAX_WORK_PLAN_BYTES - len(
+            canonical_json(with_empty_tail).encode("utf-8")
+        )
+        self.assertGreater(remaining, 0)
+        self.assertLessEqual(remaining + 1, 4096)
+
+        exact = {
+            **value,
+            "external_effects": [*value["external_effects"], "z" * remaining],
+        }
+        oversized = {
+            **value,
+            "external_effects": [*value["external_effects"], "z" * (remaining + 1)],
+        }
+        self.assertEqual(
+            len(canonical_json(exact).encode("utf-8")), MAX_WORK_PLAN_BYTES
+        )
+        self.assertEqual(WorkPlan.from_mapping(exact).canonical, canonical_json(exact))
+        with self.assertRaisesRegex(ValidationError, str(MAX_WORK_PLAN_BYTES)):
+            WorkPlan.from_mapping(oversized)
 
 
 class WorkPlanningStorageTests(unittest.TestCase):
@@ -361,13 +424,16 @@ class WorkPlanningStorageTests(unittest.TestCase):
         values.update(overrides)
         return self.database.select_work_item_for_planning(**values)
 
-    def planner_attempt(self) -> tuple[dict[str, object], dict[str, object]]:
+    def planner_attempt(
+        self, *, source_revision: str | None = None
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        source_revision = source_revision or self.SOURCE_REVISION
         run = self.database.create_run(
             project_key="planning-project",
             profile_name="Planner",
             work_item_id=self.work_item["id"],
             requested_by=self.operator["id"],
-            source_revision=self.SOURCE_REVISION,
+            source_revision=source_revision,
         )
         attempt = self.database.begin_run_attempt(
             run["id"],
@@ -380,7 +446,7 @@ class WorkPlanningStorageTests(unittest.TestCase):
             owner_id="planning-director",
             expected_attempt_version=1,
             expected_run_version=2,
-            source_revision=self.SOURCE_REVISION,
+            source_revision=source_revision,
             container_id="planner-container",
             container_name="planner",
             image_id="planner@sha256:abc",
@@ -390,7 +456,9 @@ class WorkPlanningStorageTests(unittest.TestCase):
     def record_ready(
         self, selection: dict[str, object]
     ) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
-        run, attempt = self.planner_attempt()
+        run, attempt = self.planner_attempt(
+            source_revision=str(selection["source_revision"])
+        )
         assessment = self.database.record_work_readiness(
             selection["id"],
             assessment=readiness(),
@@ -403,6 +471,19 @@ class WorkPlanningStorageTests(unittest.TestCase):
     def test_authority_is_project_local_versioned_and_required(self) -> None:
         authority = self.database.get_work_planning_authority(
             "planning-project", "operator"
+        )
+        self.assertEqual(
+            set(authority),
+            {
+                "id",
+                "version",
+                "can_select",
+                "can_disposition",
+                "created_at",
+                "project_key",
+                "user",
+                "changed_by",
+            },
         )
         self.assertEqual(authority["version"], 1)
         self.assertTrue(authority["can_select"])
@@ -429,6 +510,66 @@ class WorkPlanningStorageTests(unittest.TestCase):
             changed_by=self.operator["id"],
         )
         self.assertEqual((revised["version"], revised["can_select"]), (2, False))
+
+    def test_revoked_authority_denies_selection_and_disposition(self) -> None:
+        selected = self.select()
+        _, run, attempt = self.record_ready(selected)
+        planned = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=2,
+        )
+        self.database.set_work_planning_authority(
+            project_key="planning-project",
+            user_handle="operator",
+            can_select=False,
+            can_disposition=False,
+            expected_version=1,
+            changed_by=self.operator["id"],
+        )
+
+        with self.assertRaisesRegex(ConflictError, "selection authority"):
+            self.select(idempotency_key="selection-after-revocation")
+        with self.assertRaisesRegex(ConflictError, "disposition authority"):
+            self.database.record_work_plan_disposition(
+                selected["id"],
+                plan_id=planned["id"],
+                plan_sha256=planned["content_sha256"],
+                disposition=disposition(),
+                expected_selection_version=3,
+                recorded_by=self.operator["id"],
+            )
+
+    def test_authority_from_another_project_grants_nothing_here(self) -> None:
+        self.database.create_project(
+            instance_id=self.instance["id"],
+            krab_project_id="prj_" + "8" * 32,
+            krab_project_key="other-project",
+            display_name="Other Project",
+            context=ProjectContext.from_mapping(
+                {
+                    "purpose": "Prove project-local authority.",
+                    "instructions": ["Do not borrow authority."],
+                }
+            ),
+            created_by=self.operator["id"],
+        )
+        self.database.set_work_planning_authority(
+            project_key="other-project",
+            user_handle="other-user",
+            can_select=True,
+            can_disposition=True,
+            expected_version=0,
+            changed_by=self.operator["id"],
+        )
+
+        with self.assertRaisesRegex(ConflictError, "project-local.*authority"):
+            self.select(
+                selected_by=self.other["id"],
+                idempotency_key="cross-project-authority",
+            )
 
     def test_public_input_boundaries_fail_before_writing_authority(self) -> None:
         with self.assertRaisesRegex(ValidationError, "boolean"):
@@ -528,8 +669,60 @@ class WorkPlanningStorageTests(unittest.TestCase):
 
     def test_schema_fifty_seven_migrates_once_and_preserves_prior_state(self) -> None:
         legacy_path = Path(self.temporary.name) / "schema-v56.db"
+        timestamp = "2026-12-02T12:00:00.000000+00:00"
         with sqlite3.connect(legacy_path) as connection:
             connection.executescript(SCHEMA_V56)
+            connection.execute(
+                "INSERT INTO users "
+                "(id, handle, display_name, active, created_at, updated_at) "
+                "VALUES ('usr_legacy', 'legacy-user', 'Legacy User', 1, ?, ?)",
+                (timestamp, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO krab_instances "
+                "(id, name, base_url, created_at, updated_at) "
+                "VALUES ('krb_legacy', 'Legacy Krab', "
+                "'http://127.0.0.1:9876', ?, ?)",
+                (timestamp, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO projects "
+                "(id, krab_instance_id, krab_project_id, krab_project_key, "
+                "display_name, active, created_at, updated_at) VALUES "
+                "('prj_legacy', 'krb_legacy', ?, 'legacy-project', "
+                "'Legacy Project', 1, ?, ?)",
+                ("prj_" + "9" * 32, timestamp, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO project_context_versions "
+                "(id, project_id, version, context_json, content_sha256, "
+                "created_by, created_at) VALUES "
+                "('ctx_legacy', 'prj_legacy', 1, '{}', ?, 'usr_legacy', ?)",
+                ("a" * 64, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO work_items "
+                "(id, project_id, source, external_id, source_updated_at, "
+                "last_imported_by, created_at, updated_at) VALUES "
+                "('wki_legacy', 'prj_legacy', 'manual', 'LEGACY-1', ?, "
+                "'usr_legacy', ?, ?)",
+                (timestamp, timestamp, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO work_item_versions "
+                "(id, work_item_id, version, content_json, content_sha256, "
+                "source_updated_at, imported_by, created_at) VALUES "
+                "('wiv_legacy', 'wki_legacy', 1, '{}', ?, ?, "
+                "'usr_legacy', ?)",
+                ("b" * 64, timestamp, timestamp),
+            )
+            connection.execute(
+                "INSERT INTO work_threads "
+                "(id, work_item_id, generation, state, version, log_sequence, "
+                "created_at, updated_at, completed_at) VALUES "
+                "('wth_legacy', 'wki_legacy', 1, 'active', 1, 0, ?, ?, NULL)",
+                (timestamp, timestamp),
+            )
             connection.execute("PRAGMA user_version = 56")
         os.chmod(legacy_path, 0o600)
 
@@ -539,6 +732,10 @@ class WorkPlanningStorageTests(unittest.TestCase):
 
         self.assertEqual(first, second)
         self.assertEqual(first["schema_version"], SCHEMA_VERSION)
+        self.assertEqual(first["counts"]["users"], 1)
+        self.assertEqual(first["counts"]["projects"], 1)
+        self.assertEqual(first["counts"]["work_items"], 1)
+        self.assertEqual(first["counts"]["work_threads"], 1)
         self.assertEqual(first["counts"]["work_planning_selections"], 0)
         with migrated.connect() as connection:
             tables = {
@@ -650,7 +847,7 @@ class WorkPlanningStorageTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ConflictError, "idempotency"):
             self.select(source_revision="b" * 40)
-        with self.assertRaisesRegex(ConflictError, "could not be recorded"):
+        with self.assertRaisesRegex(ConflictError, f"already exists: {selected['id']}"):
             self.select(idempotency_key="same-exact-selection")
         with self.assertRaisesRegex(ConcurrentUpdateError, "context"):
             self.select(
@@ -671,6 +868,63 @@ class WorkPlanningStorageTests(unittest.TestCase):
                 "UPDATE work_planning_selections SET source_revision = ? WHERE id = ?",
                 ("f" * 40, selected["id"]),
             )
+
+    def test_new_selection_supersedes_an_approval_for_the_same_work_thread(
+        self,
+    ) -> None:
+        first = self.select()
+        _, first_run, first_attempt = self.record_ready(first)
+        first_plan = self.database.record_work_plan(
+            first["id"],
+            plan=plan(),
+            author_run_id=first_run["id"],
+            author_attempt_id=first_attempt["id"],
+            expected_selection_version=2,
+        )
+        self.database.record_work_plan_disposition(
+            first["id"],
+            plan_id=first_plan["id"],
+            plan_sha256=first_plan["content_sha256"],
+            disposition=disposition(),
+            expected_selection_version=3,
+            recorded_by=self.operator["id"],
+        )
+        self.assertTrue(
+            self.database.get_work_planning_selection(first["id"])["approval_effective"]
+        )
+
+        second = self.select(
+            source_revision="b" * 40,
+            idempotency_key="select-new-source-baseline",
+        )
+        superseded = self.database.get_work_planning_selection(first["id"])
+        self.assertFalse(superseded["approval_effective"])
+        self.assertIn("superseded_selection", superseded["stale_reasons"])
+
+        _, second_run, second_attempt = self.record_ready(second)
+        second_plan = self.database.record_work_plan(
+            second["id"],
+            plan=plan(revision=2),
+            author_run_id=second_run["id"],
+            author_attempt_id=second_attempt["id"],
+            expected_selection_version=2,
+        )
+        self.database.record_work_plan_disposition(
+            second["id"],
+            plan_id=second_plan["id"],
+            plan_sha256=second_plan["content_sha256"],
+            disposition=disposition(),
+            expected_selection_version=3,
+            recorded_by=self.operator["id"],
+        )
+
+        approvals = self.database.list_work_planning_selections(
+            "planning-project", state="approved"
+        )
+        self.assertEqual(
+            [item["id"] for item in approvals if item["approval_effective"]],
+            [second["id"]],
+        )
 
     def test_selection_rejects_stale_or_incompatible_inputs(self) -> None:
         cases = (
@@ -741,6 +995,25 @@ class WorkPlanningStorageTests(unittest.TestCase):
             ),
             [],
         )
+        self.select(
+            source_revision="b" * 40,
+            idempotency_key="second-list-selection",
+        )
+        self.assertEqual(
+            len(
+                self.database.list_work_planning_selections("planning-project", limit=1)
+            ),
+            1,
+        )
+        for invalid_limit in (0, 101, True):
+            with (
+                self.subTest(limit=invalid_limit),
+                self.assertRaisesRegex(ValidationError, "limit"),
+            ):
+                self.database.list_work_planning_selections(
+                    "planning-project",
+                    limit=invalid_limit,  # type: ignore[arg-type]
+                )
         with self.assertRaisesRegex(ValidationError, "state"):
             self.database.list_work_planning_selections(
                 "planning-project", state="unknown"
@@ -799,6 +1072,15 @@ class WorkPlanningStorageTests(unittest.TestCase):
             author_attempt_id=correction_attempt["id"],
             expected_selection_version=4,
         )
+        with self.assertRaisesRegex(ConflictError, "exact current plan"):
+            self.database.record_work_plan_disposition(
+                selected["id"],
+                plan_id=first["id"],
+                plan_sha256=revised["content_sha256"],
+                disposition=disposition(),
+                expected_selection_version=5,
+                recorded_by=self.operator["id"],
+            )
         approved = self.database.record_work_plan_disposition(
             selected["id"],
             plan_id=revised["id"],
@@ -810,6 +1092,16 @@ class WorkPlanningStorageTests(unittest.TestCase):
 
         self.assertEqual(assessment["selection_version"], 1)
         self.assertEqual((first["sequence"], revised["sequence"]), (1, 2))
+        self.assertIsNone(first["responds_to"])
+        self.assertEqual(
+            revised["responds_to"],
+            {
+                "plan_id": first["id"],
+                "plan_sha256": first["content_sha256"],
+                "disposition_id": requested["id"],
+                "disposition_sha256": requested["content_sha256"],
+            },
+        )
         self.assertTrue(requested["id"].startswith("wpd_"))
         self.assertEqual(requested["decision"], "changes_requested")
         expected_requested_document = {
@@ -892,6 +1184,172 @@ class WorkPlanningStorageTests(unittest.TestCase):
             },
         )
 
+    def test_authority_documents_and_read_projection_have_exact_shapes(self) -> None:
+        selected = self.select()
+        assessment, run, attempt = self.record_ready(selected)
+        expected_assessment_document = {
+            "schema_version": 1,
+            "selection": {
+                "id": selected["id"],
+                "version": 1,
+                "work_item_version_id": selected["work_item_version_id"],
+                "context_version_id": selected["context_version_id"],
+                "source_revision": selected["source_revision"],
+                "environment_sha256": selected["environment_sha256"],
+                "planner_profile_version_id": selected["planner_profile_version_id"],
+            },
+            "author": {"run_id": run["id"], "attempt_id": attempt["id"]},
+            "assessment": assessment["assessment"],
+        }
+        self.assertEqual(
+            assessment["content_sha256"],
+            content_sha256(canonical_json(expected_assessment_document)),
+        )
+        readiness_keys = {
+            "id",
+            "selection_id",
+            "selection_version",
+            "content_sha256",
+            "verdict",
+            "assessment",
+            "author_run_id",
+            "author_attempt_id",
+            "created_at",
+        }
+        self.assertEqual(set(assessment), readiness_keys)
+
+        planned = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=2,
+        )
+        expected_plan_document = {
+            "schema_version": 1,
+            "selection": {
+                "id": selected["id"],
+                "version": 2,
+                "work_item_version_id": selected["work_item_version_id"],
+                "context_version_id": selected["context_version_id"],
+                "source_revision": selected["source_revision"],
+                "environment_sha256": selected["environment_sha256"],
+                "planner_profile_version_id": selected["planner_profile_version_id"],
+            },
+            "sequence": 1,
+            "responds_to": None,
+            "readiness": {
+                "id": assessment["id"],
+                "content_sha256": assessment["content_sha256"],
+            },
+            "author": {"run_id": run["id"], "attempt_id": attempt["id"]},
+            "plan": planned["plan"],
+        }
+        self.assertEqual(
+            planned["content_sha256"],
+            content_sha256(canonical_json(expected_plan_document)),
+        )
+        plan_keys = {
+            "id",
+            "selection_id",
+            "sequence",
+            "selection_version",
+            "readiness_assessment_id",
+            "content_sha256",
+            "plan",
+            "responds_to",
+            "author_run_id",
+            "author_attempt_id",
+            "created_at",
+        }
+        self.assertEqual(set(planned), plan_keys)
+
+        approved_disposition = disposition()
+        approved = self.database.record_work_plan_disposition(
+            selected["id"],
+            plan_id=planned["id"],
+            plan_sha256=planned["content_sha256"],
+            disposition=approved_disposition,
+            expected_selection_version=3,
+            recorded_by=self.operator["id"],
+        )
+        disposition_keys = {
+            "id",
+            "selection_id",
+            "plan_id",
+            "selection_version",
+            "content_sha256",
+            "decision",
+            "disposition",
+            "recorded_by",
+            "recorded_by_id",
+            "created_at",
+        }
+        self.assertEqual(set(approved), disposition_keys)
+        self.assertEqual(approved["disposition"], approved_disposition.to_dict())
+        self.assertEqual(approved["recorded_by"], "operator")
+        self.assertEqual(approved["recorded_by_id"], self.operator["id"])
+
+        reconstructed = self.database.get_work_planning_selection(selected["id"])
+        self.assertEqual(
+            set(reconstructed),
+            {
+                "id",
+                "project_key",
+                "work_item_id",
+                "work_item_version_id",
+                "work_item_version",
+                "work_thread_id",
+                "thread_generation",
+                "thread_version",
+                "context_version_id",
+                "context_version",
+                "planner_profile_name",
+                "planner_profile_version_id",
+                "planner_profile_version",
+                "configuration_name",
+                "configuration_version_id",
+                "configuration_version",
+                "source_revision",
+                "environment",
+                "environment_sha256",
+                "content_sha256",
+                "request",
+                "selected_by",
+                "idempotency_key",
+                "state",
+                "version",
+                "readiness",
+                "plans",
+                "current_plan",
+                "current_disposition",
+                "stale_reasons",
+                "approval_effective",
+                "events",
+                "created_at",
+                "updated_at",
+            },
+        )
+        self.assertEqual(set(reconstructed["readiness"]), readiness_keys)
+        self.assertEqual(set(reconstructed["plans"][0]), plan_keys | {"disposition"})
+        self.assertEqual(reconstructed["plans"][0]["disposition"], approved)
+        self.assertEqual(set(reconstructed["current_disposition"]), disposition_keys)
+        self.assertEqual(reconstructed["current_disposition"], approved)
+        event_keys = {
+            "sequence",
+            "kind",
+            "from_state",
+            "to_state",
+            "metadata",
+            "actor_user",
+            "actor_run_id",
+            "actor_attempt_id",
+            "created_at",
+        }
+        self.assertTrue(reconstructed["events"])
+        for event in reconstructed["events"]:
+            self.assertEqual(set(event), event_keys)
+
     def test_stale_duplicate_wrong_plan_and_unauthorized_dispositions_fail(
         self,
     ) -> None:
@@ -947,6 +1405,247 @@ class WorkPlanningStorageTests(unittest.TestCase):
                 disposition=disposition(),
                 expected_selection_version=4,
                 recorded_by=self.operator["id"],
+            )
+
+    def test_plan_disposition_and_event_records_are_append_only(self) -> None:
+        selected = self.select()
+        _, run, attempt = self.record_ready(selected)
+        planned = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=2,
+        )
+        recorded = self.database.record_work_plan_disposition(
+            selected["id"],
+            plan_id=planned["id"],
+            plan_sha256=planned["content_sha256"],
+            disposition=disposition(),
+            expected_selection_version=3,
+            recorded_by=self.operator["id"],
+        )
+
+        with self.database.connect() as connection:
+            for statement, message in (
+                (
+                    "UPDATE work_plans SET content_sha256 = content_sha256 "
+                    "WHERE id = ?",
+                    "work plans are immutable",
+                ),
+                (
+                    "UPDATE work_plan_dispositions "
+                    "SET content_sha256 = content_sha256 WHERE id = ?",
+                    "work-plan dispositions are immutable",
+                ),
+                (
+                    "UPDATE work_planning_events SET kind = kind "
+                    "WHERE selection_id = ?",
+                    "work-planning events are immutable",
+                ),
+            ):
+                with (
+                    self.subTest(message=message),
+                    self.assertRaisesRegex(sqlite3.IntegrityError, message),
+                ):
+                    target = (
+                        planned["id"]
+                        if "work_plans " in statement
+                        else recorded["id"]
+                        if "dispositions" in statement
+                        else selected["id"]
+                    )
+                    connection.execute(statement, (target,))
+
+    def test_planning_writers_roll_back_injected_mid_write_failures(self) -> None:
+        def failing_connection(fragment: str) -> object:
+            return fail_after_statement(self.database, fragment)
+
+        with (
+            mock.patch.object(
+                self.database,
+                "_connection",
+                new=lambda connection=None: failing_connection(
+                    "INSERT INTO work_planning_authority_versions"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "injected failure"),
+        ):
+            self.database.set_work_planning_authority(
+                project_key="planning-project",
+                user_handle="operator",
+                can_select=False,
+                can_disposition=True,
+                expected_version=1,
+                changed_by=self.operator["id"],
+            )
+        self.assertEqual(
+            self.database.get_work_planning_authority("planning-project", "operator")[
+                "version"
+            ],
+            1,
+        )
+
+        with (
+            mock.patch.object(
+                self.database,
+                "_connection",
+                new=lambda connection=None: failing_connection(
+                    "INSERT INTO work_planning_selections"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "injected failure"),
+        ):
+            self.select()
+        self.assertEqual(
+            self.database.list_work_planning_selections("planning-project"), []
+        )
+
+        selected = self.select()
+        run, attempt = self.planner_attempt()
+        with (
+            mock.patch.object(
+                self.database,
+                "_connection",
+                new=lambda connection=None: failing_connection(
+                    "INSERT INTO work_readiness_assessments"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "injected failure"),
+        ):
+            self.database.record_work_readiness(
+                selected["id"],
+                assessment=readiness(),
+                author_run_id=run["id"],
+                author_attempt_id=attempt["id"],
+                expected_selection_version=1,
+            )
+        after_readiness_failure = self.database.get_work_planning_selection(
+            selected["id"]
+        )
+        self.assertEqual(after_readiness_failure["state"], "selected")
+        self.assertIsNone(after_readiness_failure["readiness"])
+
+        self.database.record_work_readiness(
+            selected["id"],
+            assessment=readiness(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=1,
+        )
+        with (
+            mock.patch.object(
+                self.database,
+                "_connection",
+                new=lambda connection=None: failing_connection(
+                    "INSERT INTO work_plans"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "injected failure"),
+        ):
+            self.database.record_work_plan(
+                selected["id"],
+                plan=plan(),
+                author_run_id=run["id"],
+                author_attempt_id=attempt["id"],
+                expected_selection_version=2,
+            )
+        after_plan_failure = self.database.get_work_planning_selection(selected["id"])
+        self.assertEqual(after_plan_failure["state"], "ready")
+        self.assertEqual(after_plan_failure["plans"], [])
+
+        planned = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=2,
+        )
+        with (
+            mock.patch.object(
+                self.database,
+                "_connection",
+                new=lambda connection=None: failing_connection(
+                    "UPDATE work_planning_selections SET state = ?"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "injected failure"),
+        ):
+            self.database.record_work_plan_disposition(
+                selected["id"],
+                plan_id=planned["id"],
+                plan_sha256=planned["content_sha256"],
+                disposition=disposition(),
+                expected_selection_version=3,
+                recorded_by=self.operator["id"],
+            )
+        after_disposition_failure = self.database.get_work_planning_selection(
+            selected["id"]
+        )
+        self.assertEqual(after_disposition_failure["state"], "planned")
+        self.assertIsNone(after_disposition_failure["current_disposition"])
+
+    def test_plan_correction_history_stops_at_the_configured_ceiling(self) -> None:
+        revised_configuration = self.database.revise_workflow_configuration(
+            project_key="planning-project",
+            name="default",
+            spec=WorkflowConfigurationSpec.from_mapping(
+                {
+                    "schema_version": 1,
+                    "review_separation": "different_profile_and_identity",
+                    "maintainer_approval": True,
+                    "validations": [],
+                    "max_correction_rounds": 1,
+                    "landing_mode": "manual",
+                }
+            ),
+            producer_profile_name="Producer",
+            reviewer_profile_name="Reviewer",
+            created_by=self.operator["id"],
+        )
+        selected = self.select(
+            expected_configuration_version=revised_configuration["version"],
+            idempotency_key="bounded-plan-corrections",
+        )
+        _, run, attempt = self.record_ready(selected)
+        first = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=2,
+        )
+        self.database.record_work_plan_disposition(
+            selected["id"],
+            plan_id=first["id"],
+            plan_sha256=first["content_sha256"],
+            disposition=disposition("changes_requested"),
+            expected_selection_version=3,
+            recorded_by=self.operator["id"],
+        )
+        second = self.database.record_work_plan(
+            selected["id"],
+            plan=plan(revision=2),
+            author_run_id=run["id"],
+            author_attempt_id=attempt["id"],
+            expected_selection_version=4,
+        )
+        self.database.record_work_plan_disposition(
+            selected["id"],
+            plan_id=second["id"],
+            plan_sha256=second["content_sha256"],
+            disposition=disposition("changes_requested"),
+            expected_selection_version=5,
+            recorded_by=self.operator["id"],
+        )
+
+        with self.assertRaisesRegex(ConflictError, "correction limit"):
+            self.database.record_work_plan(
+                selected["id"],
+                plan=plan(revision=3),
+                author_run_id=run["id"],
+                author_attempt_id=attempt["id"],
+                expected_selection_version=6,
             )
 
     def test_planner_identity_cannot_approve_its_own_plan(self) -> None:
@@ -1096,6 +1795,56 @@ class WorkPlanningStorageTests(unittest.TestCase):
             },
         )
 
+    def test_material_pin_guards_apply_before_readiness_and_plan_writes(self) -> None:
+        stale_before_readiness = self.select()
+        first_run, first_attempt = self.planner_attempt()
+        second_context = self.database.add_project_context(
+            "planning-project",
+            ProjectContext.from_mapping(
+                {
+                    "purpose": "Maintain the smallest honest coordination service.",
+                    "instructions": ["Use RED-first tests.", "Publish schemas."],
+                }
+            ),
+            self.operator["id"],
+        )
+        with self.assertRaisesRegex(ConflictError, "project context changed"):
+            self.database.record_work_readiness(
+                stale_before_readiness["id"],
+                assessment=readiness(),
+                author_run_id=first_run["id"],
+                author_attempt_id=first_attempt["id"],
+                expected_selection_version=1,
+            )
+
+        stale_before_plan = self.select(
+            expected_context_version_id=second_context["context_version_id"],
+            idempotency_key="selection-before-stale-plan",
+        )
+        _, plan_run, plan_attempt = self.record_ready(stale_before_plan)
+        self.database.add_project_context(
+            "planning-project",
+            ProjectContext.from_mapping(
+                {
+                    "purpose": "Maintain the smallest honest coordination service.",
+                    "instructions": [
+                        "Use RED-first tests.",
+                        "Publish schemas.",
+                        "Keep liveness distinct from readiness.",
+                    ],
+                }
+            ),
+            self.operator["id"],
+        )
+        with self.assertRaisesRegex(ConflictError, "project context changed"):
+            self.database.record_work_plan(
+                stale_before_plan["id"],
+                plan=plan(),
+                author_run_id=plan_run["id"],
+                author_attempt_id=plan_attempt["id"],
+                expected_selection_version=2,
+            )
+
     def test_completed_work_thread_makes_the_selection_stale(self) -> None:
         selected = self.select()
         with self.database.connect() as connection:
@@ -1171,6 +1920,38 @@ class WorkPlanningStorageTests(unittest.TestCase):
                 author_run_id=second_run["id"],
                 author_attempt_id=second_attempt["id"],
                 expected_selection_version=2,
+            )
+
+    def test_author_attempt_must_be_running_at_the_selected_source(self) -> None:
+        selected = self.select()
+        run, attempt = self.planner_attempt()
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE run_attempts SET source_revision = ? WHERE id = ?",
+                ("b" * 40, attempt["id"]),
+            )
+        with self.assertRaisesRegex(ConflictError, "attempt source revision"):
+            self.database.record_work_readiness(
+                selected["id"],
+                assessment=readiness(),
+                author_run_id=run["id"],
+                author_attempt_id=attempt["id"],
+                expected_selection_version=1,
+            )
+
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE run_attempts SET source_revision = ?, state = 'preparing' "
+                "WHERE id = ?",
+                (self.SOURCE_REVISION, attempt["id"]),
+            )
+        with self.assertRaisesRegex(ConflictError, "attempt is not running"):
+            self.database.record_work_readiness(
+                selected["id"],
+                assessment=readiness(),
+                author_run_id=run["id"],
+                author_attempt_id=attempt["id"],
+                expected_selection_version=1,
             )
 
 

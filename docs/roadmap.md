@@ -3813,17 +3813,34 @@ the current authorized state after restart and rejects stale inputs, duplicate
 or wrong-plan dispositions, unauthorized actors, and planner self-approval. It
 does not launch a planner or producer, expose an operator surface, or admit an
 implementation workflow; those remain M20B-M20D work. The final serial gate
-passed 1,898 tests in 521 seconds at 87% branch-aware coverage overall, with 89%
-for the new planning storage and 97% for its domain contracts.
+passes all 1,911 discovered tests at 87% branch-aware coverage overall, with
+89% for the planning storage and 98% for its domain contracts.
 
-Survivor-driven focused mutation killed 170/200 contract mutants (85%), all
-400 behavior-changing selection/authority mutants, 141/154 staleness and
-provenance mutants (91.56%), and 79/80 disposition-authority mutants (98.75%).
-The classified survivors are diagnostic-only labels, SQL case-only
-equivalents, or branches that require violating the trusted schema/transaction
-invariants. In particular, the sole disposition survivor assumes a `planned`
-selection can exist without the plan inserted in the same committed
-transaction. M20A therefore preserves the accepted boundary: validate
+The 2026-12-10 Five Gates remediation added revocation and cross-project proofs,
+single-current-approval projection, rollback injection, exact correction
+feedback links and ceilings, complete planner provenance checks, bounded
+listing, immutable-plan/disposition/event proofs, non-empty migration evidence,
+and the missing plan execution/evidence fields. A locked GitHub Actions
+workflow now supplies the repository `quality` check; making that check required
+remains an explicit repository-administrator action outside MGB.
+
+Planning-authority grant and revocation remain internal, operator-only storage
+administration in M20A. They are not exposed through the service, worker
+gateway, CLI, or control room, and selection or disposition authority cannot
+grant more authority. A public administrative surface requires a later,
+separately reviewed capability rather than being smuggled into ordinary plan
+actions.
+
+The reproducible clean-cache mutation gate now generates only
+`work_planning.py` and `storage/work_planning.py`, runs serially, and enforces
+the repository's 80% floor. Its clean pass killed 2,122/2,579 mutants (82.28%)
+with no timeout, suspicious, or untested outcomes. Survivor-driven exact
+authority-envelope and read-projection assertions then killed another 147
+mutants; the exported evidence is 2,269/2,579 (87.98%). The remaining sampled
+survivors are diagnostic-label changes, SQLite keyword-case equivalents, or
+branches that require violating trusted schema/transaction invariants. Final
+value assertions found during that classification were added without inflating
+the published score. M20A therefore preserves the accepted boundary: validate
 untrusted inputs at admission, then trust MGB's private control-plane state
 rather than manufacturing corrupt-database tests.
 

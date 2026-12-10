@@ -676,11 +676,20 @@ are:
 ```console
 make quality
 make mutation-clean
+make mutation-work-planning
 make candidate-test
 make gate-test
 make integration-test
 make live-supervisor
 ```
+
+Pull requests and pushes to `main` run the repository's `quality` GitHub Actions
+check from the locked development toolchain. Repository administrators should
+configure that named check as required for `main`; the workflow supplies the
+check, while branch-protection authority remains outside this repository.
+`mutation-work-planning` is the reproducible, clean-cache focused mutation gate
+for the M20 planning contracts and storage kernel. It runs serially to keep its
+memory demand bounded and enforces the same 80% kill floor.
 
 With the sister repository checked out beside this one, the repeatable live
 transport proof is:

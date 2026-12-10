@@ -154,10 +154,13 @@ class WorkPlan:
     scope: tuple[str, ...]
     exclusions: tuple[str, ...]
     intended_changes: tuple[str, ...]
+    affected_components: tuple[str, ...]
     red_tests: tuple[str, ...]
     happy_path_checks: tuple[str, ...]
     sad_path_checks: tuple[str, ...]
+    required_evidence: tuple[str, ...]
     dependencies: tuple[str, ...]
+    sequencing: tuple[str, ...]
     risks: tuple[str, ...]
     assumptions: tuple[str, ...]
     unresolved_questions: tuple[str, ...]
@@ -168,18 +171,24 @@ class WorkPlan:
         required = {
             "scope",
             "intended_changes",
+            "affected_components",
             "red_tests",
             "happy_path_checks",
             "sad_path_checks",
+            "required_evidence",
+            "sequencing",
         }
         for field in (
             "scope",
             "exclusions",
             "intended_changes",
+            "affected_components",
             "red_tests",
             "happy_path_checks",
             "sad_path_checks",
+            "required_evidence",
             "dependencies",
+            "sequencing",
             "risks",
             "assumptions",
             "unresolved_questions",
@@ -205,10 +214,13 @@ class WorkPlan:
             "scope",
             "exclusions",
             "intended_changes",
+            "affected_components",
             "red_tests",
             "happy_path_checks",
             "sad_path_checks",
+            "required_evidence",
             "dependencies",
+            "sequencing",
             "risks",
             "assumptions",
             "unresolved_questions",
@@ -222,10 +234,13 @@ class WorkPlan:
             scope=value["scope"],  # type: ignore[arg-type]
             exclusions=value["exclusions"],  # type: ignore[arg-type]
             intended_changes=value["intended_changes"],  # type: ignore[arg-type]
+            affected_components=value["affected_components"],  # type: ignore[arg-type]
             red_tests=value["red_tests"],  # type: ignore[arg-type]
             happy_path_checks=value["happy_path_checks"],  # type: ignore[arg-type]
             sad_path_checks=value["sad_path_checks"],  # type: ignore[arg-type]
+            required_evidence=value["required_evidence"],  # type: ignore[arg-type]
             dependencies=value["dependencies"],  # type: ignore[arg-type]
+            sequencing=value["sequencing"],  # type: ignore[arg-type]
             risks=value["risks"],  # type: ignore[arg-type]
             assumptions=value["assumptions"],  # type: ignore[arg-type]
             unresolved_questions=value["unresolved_questions"],  # type: ignore[arg-type]
@@ -238,10 +253,13 @@ class WorkPlan:
             "scope": list(self.scope),
             "exclusions": list(self.exclusions),
             "intended_changes": list(self.intended_changes),
+            "affected_components": list(self.affected_components),
             "red_tests": list(self.red_tests),
             "happy_path_checks": list(self.happy_path_checks),
             "sad_path_checks": list(self.sad_path_checks),
+            "required_evidence": list(self.required_evidence),
             "dependencies": list(self.dependencies),
+            "sequencing": list(self.sequencing),
             "risks": list(self.risks),
             "assumptions": list(self.assumptions),
             "unresolved_questions": list(self.unresolved_questions),
