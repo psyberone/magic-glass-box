@@ -995,16 +995,51 @@ class WorkPlanningStorageTests(unittest.TestCase):
             ),
             [],
         )
-        self.select(
-            source_revision="b" * 40,
-            idempotency_key="second-list-selection",
-        )
-        self.assertEqual(
-            len(
-                self.database.list_work_planning_selections("planning-project", limit=1)
+        descending_ids = [f"wps_{value:032x}" for value in range(100, 0, -1)]
+        with (
+            mock.patch.object(
+                self.database, "now", return_value="2030-01-01T00:00:00.000000+00:00"
             ),
-            1,
+            mock.patch.object(self.database, "new_id", side_effect=descending_ids),
+        ):
+            second = self.select(
+                source_revision="b" * 40,
+                idempotency_key="second-list-selection",
+            )
+            self.assertEqual(
+                [
+                    item["id"]
+                    for item in self.database.list_work_planning_selections(
+                        "planning-project", limit=1
+                    )
+                ],
+                [second["id"]],
+            )
+            self.assertEqual(
+                [
+                    item["id"]
+                    for item in self.database.list_work_planning_selections(
+                        "planning-project", state="selected", limit=1
+                    )
+                ],
+                [second["id"]],
+            )
+            latest = second
+            for index in range(99):
+                latest = self.select(
+                    source_revision=f"{index:040x}",
+                    idempotency_key=f"bounded-list-selection-{index}",
+                )
+        bounded = self.database.list_work_planning_selections("planning-project")
+        bounded_selected = self.database.list_work_planning_selections(
+            "planning-project", state="selected"
         )
+        self.assertEqual(len(bounded), 100)
+        self.assertEqual(len(bounded_selected), 100)
+        self.assertEqual(bounded[0]["id"], latest["id"])
+        self.assertEqual(bounded_selected[0]["id"], latest["id"])
+        self.assertNotIn(selected["id"], {item["id"] for item in bounded})
+        self.assertNotIn(selected["id"], {item["id"] for item in bounded_selected})
         for invalid_limit in (0, 101, True):
             with (
                 self.subTest(limit=invalid_limit),
@@ -1409,7 +1444,7 @@ class WorkPlanningStorageTests(unittest.TestCase):
 
     def test_plan_disposition_and_event_records_are_append_only(self) -> None:
         selected = self.select()
-        _, run, attempt = self.record_ready(selected)
+        assessment, run, attempt = self.record_ready(selected)
         planned = self.database.record_work_plan(
             selected["id"],
             plan=plan(),
@@ -1427,20 +1462,29 @@ class WorkPlanningStorageTests(unittest.TestCase):
         )
 
         with self.database.connect() as connection:
-            for statement, message in (
+            for statement, target, message in (
+                (
+                    "UPDATE work_readiness_assessments "
+                    "SET content_sha256 = content_sha256 WHERE id = ?",
+                    assessment["id"],
+                    "work-readiness assessments are immutable",
+                ),
                 (
                     "UPDATE work_plans SET content_sha256 = content_sha256 "
                     "WHERE id = ?",
+                    planned["id"],
                     "work plans are immutable",
                 ),
                 (
                     "UPDATE work_plan_dispositions "
                     "SET content_sha256 = content_sha256 WHERE id = ?",
+                    recorded["id"],
                     "work-plan dispositions are immutable",
                 ),
                 (
                     "UPDATE work_planning_events SET kind = kind "
                     "WHERE selection_id = ?",
+                    selected["id"],
                     "work-planning events are immutable",
                 ),
             ):
@@ -1448,13 +1492,34 @@ class WorkPlanningStorageTests(unittest.TestCase):
                     self.subTest(message=message),
                     self.assertRaisesRegex(sqlite3.IntegrityError, message),
                 ):
-                    target = (
-                        planned["id"]
-                        if "work_plans " in statement
-                        else recorded["id"]
-                        if "dispositions" in statement
-                        else selected["id"]
-                    )
+                    connection.execute(statement, (target,))
+
+            for statement, target, message in (
+                (
+                    "DELETE FROM work_readiness_assessments WHERE id = ?",
+                    assessment["id"],
+                    "work-readiness assessments cannot be deleted",
+                ),
+                (
+                    "DELETE FROM work_plans WHERE id = ?",
+                    planned["id"],
+                    "work plans cannot be deleted",
+                ),
+                (
+                    "DELETE FROM work_plan_dispositions WHERE id = ?",
+                    recorded["id"],
+                    "work-plan dispositions cannot be deleted",
+                ),
+                (
+                    "DELETE FROM work_planning_events WHERE selection_id = ?",
+                    selected["id"],
+                    "work-planning events cannot be deleted",
+                ),
+            ):
+                with (
+                    self.subTest(message=message),
+                    self.assertRaisesRegex(sqlite3.IntegrityError, message),
+                ):
                     connection.execute(statement, (target,))
 
     def test_planning_writers_roll_back_injected_mid_write_failures(self) -> None:

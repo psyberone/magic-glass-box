@@ -3774,7 +3774,8 @@ unenforced-storage acknowledgement does not complete M19 either.
 
 ## Milestone 20: work readiness and human-approved plans
 
-**Status: M20A complete; M20B is the next planned checkpoint**
+**Status: M20A implementation complete; Five Gates remediation active; M20B
+follows acceptance**
 
 M20 is implemented and reviewed as four honest checkpoints. Later checkpoints
 consume the authority established by earlier ones; they do not widen an earlier
@@ -3788,8 +3789,11 @@ checkpoint after it has been accepted:
   an agent or an implementation workflow.
 - **M20B — pinned planner execution:** add the read-only planning prescription,
   gateway submissions, restart-safe director, incomplete-work return path, and
-  same-role planning correction loop. Planner runs must author the M20A records
-  through exact run and attempt provenance; transcripts are never authority.
+  same-role planning correction loop. Add the explicit owner ruling or replan
+  action required when the pinned correction ceiling is reached; no agent may
+  silently extend or bypass that ceiling. Planner runs must author the M20A
+  records through exact run and attempt provenance; transcripts are never
+  authority.
 - **M20C — producer admission and provenance:** require the current approved
   plan before the implementation director can create its initial producer,
   invalidate admission when any material pin changes, and carry the plan
@@ -3813,7 +3817,7 @@ the current authorized state after restart and rejects stale inputs, duplicate
 or wrong-plan dispositions, unauthorized actors, and planner self-approval. It
 does not launch a planner or producer, expose an operator surface, or admit an
 implementation workflow; those remain M20B-M20D work. The final serial gate
-passes all 1,911 discovered tests at 87% branch-aware coverage overall, with
+executes all 1,911 unittest cases at 87% branch-aware coverage overall, with
 89% for the planning storage and 98% for its domain contracts.
 
 The 2026-12-10 Five Gates remediation added revocation and cross-project proofs,
@@ -3823,6 +3827,34 @@ listing, immutable-plan/disposition/event proofs, non-empty migration evidence,
 and the missing plan execution/evidence fields. A locked GitHub Actions
 workflow now supplies the repository `quality` check; making that check required
 remains an explicit repository-administrator action outside MGB.
+
+The second Five Gates remediation orders bounded selection reads by the
+monotonic admitted-selection event, so the current non-superseded selection
+remains reachable after more than 100 historical selections even when wall
+clock timestamps collide. It proves the limit on both filtered and unfiltered
+reads and covers every readiness, plan, disposition, and planning-event
+immutability trigger for both update and deletion. The multi-hour clean
+mutation campaign remains an explicit milestone/release gate rather than an
+impractical per-PR hosted job; GitHub `quality` enforces lint, the unittest
+suite, and the 85% branch-aware coverage floor. Requiring that named check is
+still repository administration, not a claim this tree can enforce.
+
+The documented `make quality` gate executed 1,911 unittest cases in 460 seconds
+for this remediation. Independent discovery against a clean archive of the
+prior `2c4aa0e` candidate also counts 1,911 cases; the Five Gates scratch-run
+count of 1,905 is not reproducible from that immutable tree and is refuted by
+the exact command and clean-tree discovery evidence rather than copied into the
+roadmap.
+
+Focused fault injection then reproduced the remaining evidence gaps directly.
+Replacing the state-filtered limit with `1000` failed the bounded-list test;
+restoring the old timestamp/random-ID ordering against 100 deliberately tied
+timestamps also failed because it hid the current selection;
+neutralizing the readiness-update, plan-delete, disposition-delete, and
+event-delete triggers produced four independent failures in the append-only
+test. Restoring the production implementations returned both focused tests to
+green. This supplements, without relabelling or rerunning, the prior exported
+2,269/2,579 mutation result.
 
 Planning-authority grant and revocation remain internal, operator-only storage
 administration in M20A. They are not exposed through the service, worker
@@ -3895,6 +3927,13 @@ authority, or permit material scope expansion. A material change to the work
 item, project context, source baseline, environment, or plan invalidates the
 approval and requires an explicit replan or owner ruling rather than guessed
 continuation.
+
+M20A fails closed when the pinned correction ceiling is exhausted: it neither
+extends the ceiling nor admits another same-pin selection. Until M20B supplies
+the explicit owner-ruling/replan action, the only available retry is a material
+pin change that creates a genuinely new planning selection. M20D must expose
+that later action as bounded operator authority before the planning loop is used
+unattended.
 
 Every transition uses optimistic versions and immutable artifact links. A
 restart reconstructs selection, readiness responsibility, the current plan,

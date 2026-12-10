@@ -1595,15 +1595,22 @@ class WorkPlanningStorage:
                 raise NotFoundError(f"project not found: {project_key}")
             if state is None:
                 rows = connection.execute(
-                    "SELECT id FROM work_planning_selections "
-                    "WHERE project_id = ? ORDER BY created_at, id LIMIT ?",
+                    "SELECT selection.id FROM work_planning_selections selection "
+                    "JOIN work_planning_events selected_event "
+                    "ON selected_event.selection_id = selection.id "
+                    "AND selected_event.kind = 'work_planning.selected' "
+                    "WHERE selection.project_id = ? "
+                    "ORDER BY selected_event.id DESC LIMIT ?",
                     (project["id"], limit),
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT id FROM work_planning_selections "
-                    "WHERE project_id = ? AND state = ? ORDER BY created_at, id "
-                    "LIMIT ?",
+                    "SELECT selection.id FROM work_planning_selections selection "
+                    "JOIN work_planning_events selected_event "
+                    "ON selected_event.selection_id = selection.id "
+                    "AND selected_event.kind = 'work_planning.selected' "
+                    "WHERE selection.project_id = ? AND selection.state = ? "
+                    "ORDER BY selected_event.id DESC LIMIT ?",
                     (project["id"], state, limit),
                 ).fetchall()
             return [

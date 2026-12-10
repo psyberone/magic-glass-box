@@ -689,7 +689,11 @@ configure that named check as required for `main`; the workflow supplies the
 check, while branch-protection authority remains outside this repository.
 `mutation-work-planning` is the reproducible, clean-cache focused mutation gate
 for the M20 planning contracts and storage kernel. It runs serially to keep its
-memory demand bounded and enforces the same 80% kill floor.
+memory demand bounded and enforces the same 80% kill floor. Full clean mutation
+campaigns are milestone/release evidence rather than per-PR GitHub jobs: their
+multi-hour runtime and memory profile are deliberately kept outside the fast
+`quality` check, but a milestone cannot close without the applicable mutation
+gate clearing the floor.
 
 With the sister repository checked out beside this one, the repeatable live
 transport proof is:

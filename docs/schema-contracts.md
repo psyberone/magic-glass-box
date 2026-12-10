@@ -439,7 +439,8 @@ Control-plane schema v53 gives terminal run attempts one bounded failure class:
 `agent_failure`, `gateway_timeout`, or `provider_ambiguous`. The detailed
 provider response remains outside the durable attempt row. The same migration
 preserves the correction-ceiling and workflow-ruling relations while adding the
-landing-authority mismatch shape used by recovery.
+`no_candidate_changes` ruling kind. The landing-authority mismatch ruling and
+its recovery shape predate schema v53.
 
 Control-plane schema v54 pins each registered Krab instance to an admitted
 schema contract (7 or 8) and records contract changes in an immutable event
