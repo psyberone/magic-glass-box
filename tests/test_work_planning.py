@@ -1079,7 +1079,7 @@ class WorkPlanningStorageTests(unittest.TestCase):
             ),
             [],
         )
-        descending_ids = [f"wps_{value:032x}" for value in range(100, 0, -1)]
+        descending_ids = [f"wps_{value:032x}" for value in range(101, 0, -1)]
         with (
             mock.patch.object(
                 self.database, "now", return_value="2030-01-01T00:00:00.000000+00:00"
@@ -1109,7 +1109,7 @@ class WorkPlanningStorageTests(unittest.TestCase):
                 [second["id"]],
             )
             latest = second
-            for index in range(99):
+            for index in range(100):
                 latest = self.select(
                     source_revision=f"{index:040x}",
                     idempotency_key=f"bounded-list-selection-{index}",

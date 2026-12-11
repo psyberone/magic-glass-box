@@ -3829,8 +3829,9 @@ single-current-approval projection, rollback injection, exact correction
 feedback links and ceilings, complete planner provenance checks, bounded
 listing, immutable-plan/disposition/event proofs, non-empty migration evidence,
 and the missing plan execution/evidence fields. A locked GitHub Actions
-workflow now supplies the repository `quality` check; making that check required
-remains an explicit repository-administrator action outside MGB.
+workflow now supplies the repository `quality` check. Live main-branch
+protection requires that named context; strictness, status-app binding, and
+administrator enforcement remain repository-administrator policy outside MGB.
 
 The second Five Gates remediation orders bounded selection reads by the
 monotonic admitted-selection event, so the current non-superseded selection
@@ -3840,8 +3841,9 @@ reads and covers every readiness, plan, disposition, and planning-event
 immutability trigger for both update and deletion. The multi-hour clean
 mutation campaign remains an explicit milestone/release gate rather than an
 impractical per-PR hosted job; GitHub `quality` enforces lint, the unittest
-suite, and the 85% branch-aware coverage floor. Requiring that named check is
-still repository administration, not a claim this tree can enforce.
+suite, and the 85% branch-aware coverage floor. Main branch protection requires
+the context, while its non-strict, app-unpinned policy and administrator bypass
+remain visible repository settings rather than source-tree guarantees.
 
 The documented `make quality` gate executed 1,911 unittest cases in 460 seconds
 for this remediation because the sibling imitation-krab checkout was present.
@@ -3871,9 +3873,19 @@ test before the unchanged production query returns it to green. The rescore
 also established the environment-dependent 1,911/1,905 test-count explanation
 above. The resulting full local `make quality` gate ran 1,911 cases in 543
 seconds at 87% branch-aware coverage overall, with planning storage at 89% and
-its domain contracts at 98%. Requiring GitHub's existing `quality` check
-remains the one repository-administrator action that source changes cannot
-perform.
+its domain contracts at 98%. The required `quality` context was already present
+in live main-branch protection; this remediation does not claim stronger
+strictness, app identity, or administrator enforcement than that configuration
+provides.
+
+Human triage of the rescore found that moving the original selection to
+`ready` had left exactly 100 rows in the `selected` state, so the filtered
+default limit could again be ignored without changing the result. The bounded
+fixture now retains 101 matching selected rows. Replacing the filtered limit
+with `1000` therefore fails independently while the production query continues
+to return only the newest 100. The final local `make quality` gate for this
+triage ran 1,911 cases in 409 seconds at the same 87% overall, 89% planning-
+storage, and 98% planning-contract coverage levels.
 
 Planning-authority grant and revocation remain internal, operator-only storage
 administration in M20A. They are not exposed through the service, worker
