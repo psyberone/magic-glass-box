@@ -3265,6 +3265,7 @@ milestone. The future sequence is deliberately dependency-shaped:
 | M19A | Quota-backed worker storage | Removes the accepted local storage escape before adding another execution deployment. |
 | M19B | Containerized remote runner | Standardizes the remote substrate on top of enforceable storage and the proven M15 authority contract. |
 | M20 | Work readiness and approved plans | Establishes durable product and plan authority before a UI exposes actions for it. |
+| M20.5 | Python 3.13 runtime baseline | Raises and proves the minimum interpreter and shipped-image baseline before drift observation and human surfaces multiply the environments that must be migrated. |
 | M21 | Project baseline drift awareness | Makes external repository movement an explicit fact that can stale plans and candidates before the workspace renders them. |
 | M22 | Read-only project workspace | Proves one truthful human view of the existing ledger before adding browser mutations. |
 | M23 | Human developer actions | Adds identity-bound, versioned actions only after the read model is coherent. |
@@ -3981,6 +3982,43 @@ across coordinator restarts, reject a stale approval and a planner self-
 approval, and carry the approved plan identity through candidate review,
 validation, and the final audit trail without treating plan approval as product
 or landing approval.
+
+## Milestone 20.5: Python 3.13 runtime baseline
+
+**Status: planned after M20 and before M21**
+
+Raise MGB's minimum supported Python version from 3.11 to 3.13 before the
+baseline observer and human workspace add more deployment and presentation
+surfaces. Python 3.13 is the new support floor, not merely an additional CI
+matrix row. A newer compatible interpreter may also be tested, but it cannot
+substitute for proving the oldest declared version.
+
+Treat the change as one bounded runtime migration. Update package metadata,
+the locked development toolchain, Ruff's target, CI, operator examples, live
+proof defaults, and every shipped control-plane, provider, worker, and remote-
+appliance image that embeds Python. Container bases remain digest-pinned. Audit
+runtime-sensitive behavior such as SQLite transactions and migrations,
+subprocess and signal handling, multiprocessing, filesystem boundaries,
+archive handling, and datetime or serialization behavior; do not rewrite
+working code merely to consume new language features.
+
+The migration must remain honest at every entry point. A clean install on
+Python 3.13 succeeds from the published metadata and lock, while installation
+on Python 3.12 is rejected by the declared floor. Documentation and diagnostic
+output must not imply continued 3.11 or 3.12 support, and no container or
+remote path may retain an accidental older-runtime fallback. Provider or
+platform incompatibilities discovered during the upgrade are either corrected
+within this bounded slice or recorded as explicit blockers; they are not hidden
+behind an untested compatibility claim.
+
+**Exit proof:** build and install the package and optional connector surface in
+a clean Python 3.13 environment; run the full lint, test, branch-coverage, and
+focused mutation gates at the 85% coverage and 80% mutation floors; exercise
+database creation plus migration/restart; and complete representative local
+CLI, networkless worker/provider gateway, and rebuilt remote-appliance smokes
+from digest-pinned Python 3.13 images. Prove the package metadata rejects Python
+3.12, then record the exact interpreter, lock, image, and platform identities
+that M21 will treat as baseline facts.
 
 ## Milestone 21: project baseline drift awareness
 
