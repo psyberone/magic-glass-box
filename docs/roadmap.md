@@ -3266,6 +3266,7 @@ milestone. The future sequence is deliberately dependency-shaped:
 | M19B | Containerized remote runner | Standardizes the remote substrate on top of enforceable storage and the proven M15 authority contract. |
 | M20 | Work readiness and approved plans | Establishes durable product and plan authority before a UI exposes actions for it. |
 | M20.5 | Python 3.13 runtime baseline | Raises and proves the minimum interpreter and shipped-image baseline before drift observation and human surfaces multiply the environments that must be migrated. |
+| H-CI | GitHub CI gate hardening | Applies the proven small-project gate pattern after the runtime migration without turning multi-hour mutation or live infrastructure into a per-PR tax. |
 | M21 | Project baseline drift awareness | Makes external repository movement an explicit fact that can stale plans and candidates before the workspace renders them. |
 | M22 | Read-only project workspace | Proves one truthful human view of the existing ledger before adding browser mutations. |
 | M23 | Human developer actions | Adds identity-bound, versioned actions only after the read model is coherent. |
@@ -4019,6 +4020,65 @@ CLI, networkless worker/provider gateway, and rebuilt remote-appliance smokes
 from digest-pinned Python 3.13 images. Prove the package metadata rejects Python
 3.12, then record the exact interpreter, lock, image, and platform identities
 that M21 will treat as baseline facts.
+
+## Housekeeping track: GitHub CI gate hardening
+
+**Status: planned after M20.5 and before M21; not a product milestone**
+
+A local peer-repository sweep found a useful progression rather than one gate
+to copy wholesale. Five Gates uses commit-pinned actions, read-only authority,
+and bounded jobs. Imitation Krab adds minimum-and-newest Python jobs, a clean
+wheel smoke, and one always-reporting required-check aggregator. Whodunnit adds
+a pinned runner, pull-request-aware cancellation, workflow-policy tests,
+package isolation, mutation and planted-fault lanes, and a stable aggregate
+check. Panopticon additionally audits workflows with actionlint and zizmor and
+separates expensive or hostile integration and security work from the ordinary
+merge gate. Fire Sprite and OCRDb demonstrate the smaller baseline but do not
+carry enough policy for MGB's authority surface.
+
+Apply the proportionate common pattern to MGB after Python 3.13 becomes the
+declared floor:
+
+- keep workflow and third-party actions pinned to immutable commits, pin the
+  runner image, set explicit least-privilege permissions, and disable persisted
+  checkout credentials;
+- cancel superseded pull-request runs without cancelling evidence for pushes
+  already admitted to `main`;
+- run the deterministic gate on Python 3.13 and the newest supported stable
+  Python, with branch-aware coverage measured once rather than accidentally
+  weakened across partial matrix jobs;
+- build the wheel, install it without source-tree or dependency leakage in a
+  clean environment, and smoke every shipped console entry point that does not
+  require external credentials or infrastructure;
+- make one stable, always-reporting aggregate context fail when any required
+  lane fails, is cancelled, or is unexpectedly skipped, so matrix reshaping
+  does not silently change branch protection;
+- lint and security-audit the workflow definitions and pin their intended
+  invariants in tests, including triggers, timeouts, permissions, action pins,
+  checkout credentials, required dependencies, and the aggregate job; and
+- document and verify the matching GitHub ruleset or branch-protection policy,
+  including the exact required context and the chosen strictness, app binding,
+  review, and administrator-bypass posture. Repository settings remain
+  external facts and must not be overstated as source-tree guarantees.
+
+Keep nondeterministic or high-cost evidence separate. Dependency audit and
+CodeQL may receive bounded pull-request or scheduled lanes with explicit outage
+behavior and least privilege. The multi-hour clean mutation campaign remains a
+milestone/release gate, while focused mutation remains required for changed
+authority seams. Real Docker, SSH, provider, and paid inference proofs remain
+explicit live gates. Do not import Panopticon's `pull_request_target`, fork
+label, scanner-baseline, or hostile-fixture machinery unless MGB later develops
+that exact threat and contributor model.
+
+**Exit proof:** deliberately fail each lint, test, coverage, supported-version,
+wheel-install, entry-point, and workflow-policy lane and prove the one required
+aggregate context cannot report success through failure, cancellation, or
+skip. Prove pull-request supersession cancels only the older pull-request run,
+the checkout has no persisted GitHub credential, Python 3.13 and the newest
+supported stable Python both pass from the locked toolchain, actionlint and
+zizmor pass, and the live repository policy requires the exact aggregate
+context it documents. Record dependency/security lanes and their outage
+semantics separately from that deterministic merge verdict.
 
 ## Milestone 21: project baseline drift awareness
 
