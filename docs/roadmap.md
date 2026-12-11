@@ -3816,9 +3816,13 @@ approval projection, and an append-only event chain. The kernel reconstructs
 the current authorized state after restart and rejects stale inputs, duplicate
 or wrong-plan dispositions, unauthorized actors, and planner self-approval. It
 does not launch a planner or producer, expose an operator surface, or admit an
-implementation workflow; those remain M20B-M20D work. The final serial gate
-executes all 1,911 unittest cases at 87% branch-aware coverage overall, with
-89% for the planning storage and 98% for its domain contracts.
+implementation workflow; those remain M20B-M20D work. In the full local
+integration layout, where the sibling imitation-krab checkout is available,
+the final serial gate executes 1,911 unittest cases at 87% branch-aware
+coverage overall, with 89% for the planning storage and 98% for its domain
+contracts. An isolated checkout executes 1,905 cases with one class-level skip
+covering the six live Krab transport methods; that is the expected GitHub
+`quality` layout, not a different product result.
 
 The 2026-12-10 Five Gates remediation added revocation and cross-project proofs,
 single-current-approval projection, rollback injection, exact correction
@@ -3840,11 +3844,12 @@ suite, and the 85% branch-aware coverage floor. Requiring that named check is
 still repository administration, not a claim this tree can enforce.
 
 The documented `make quality` gate executed 1,911 unittest cases in 460 seconds
-for this remediation. Independent discovery against a clean archive of the
-prior `2c4aa0e` candidate also counts 1,911 cases; the Five Gates scratch-run
-count of 1,905 is not reproducible from that immutable tree and is refuted by
-the exact command and clean-tree discovery evidence rather than copied into the
-roadmap.
+for this remediation because the sibling imitation-krab checkout was present.
+Five Gates reproduced 1,905 cases with one class-level skip in isolated clones
+of both `2c4aa0e` and `35edd71`; GitHub `quality` checks out only this repository
+and therefore has the same standalone shape. The six-case difference is fully
+accounted for by the live Krab transport class rather than a disagreement about
+test discovery or the M20A coverage result.
 
 Focused fault injection then reproduced the remaining evidence gaps directly.
 Replacing the state-filtered limit with `1000` failed the bounded-list test;
@@ -3855,6 +3860,20 @@ event-delete triggers produced four independent failures in the append-only
 test. Restoring the production implementations returned both focused tests to
 green. This supplements, without relabelling or rerunning, the prior exported
 2,269/2,579 mutation result.
+
+The fix-only rescore then exercised the rewritten selection query itself. The
+listing proof now creates an eventful selection and a selected item in a second
+project, and asserts both filtered and unfiltered reads remain duplicate-free,
+bounded, and project-local. Three independent fault injections—removing the
+unfiltered project predicate, removing the filtered project predicate, and
+removing the unfiltered selected-event kind predicate—each fail that focused
+test before the unchanged production query returns it to green. The rescore
+also established the environment-dependent 1,911/1,905 test-count explanation
+above. The resulting full local `make quality` gate ran 1,911 cases in 543
+seconds at 87% branch-aware coverage overall, with planning storage at 89% and
+its domain contracts at 98%. Requiring GitHub's existing `quality` check
+remains the one repository-administrator action that source changes cannot
+perform.
 
 Planning-authority grant and revocation remain internal, operator-only storage
 administration in M20A. They are not exposed through the service, worker

@@ -424,6 +424,65 @@ class WorkPlanningStorageTests(unittest.TestCase):
         values.update(overrides)
         return self.database.select_work_item_for_planning(**values)
 
+    def select_for_other_project(self) -> dict[str, object]:
+        other_project = self.database.create_project(
+            instance_id=self.instance["id"],
+            krab_project_id="prj_" + "9" * 32,
+            krab_project_key="other-list-project",
+            display_name="Other List Project",
+            context=ProjectContext.from_mapping(
+                {
+                    "purpose": "Prove planning reads remain project-local.",
+                    "instructions": ["Do not expose another project's selections."],
+                }
+            ),
+            created_by=self.operator["id"],
+        )
+        other_work_item = self.database.import_work_item(
+            project_key="other-list-project",
+            envelope=self.envelope(updated=True),
+            imported_by=self.operator["id"],
+        )
+        self.database.create_workflow_configuration(
+            project_key="other-list-project",
+            name="default",
+            spec=WorkflowConfigurationSpec.from_mapping(
+                {
+                    "schema_version": 1,
+                    "review_separation": "different_profile_and_identity",
+                    "maintainer_approval": True,
+                    "validations": [],
+                    "max_correction_rounds": 3,
+                    "landing_mode": "manual",
+                }
+            ),
+            producer_profile_name="Producer",
+            reviewer_profile_name="Reviewer",
+            created_by=self.operator["id"],
+        )
+        self.database.set_work_planning_authority(
+            project_key="other-list-project",
+            user_handle="operator",
+            can_select=True,
+            can_disposition=True,
+            expected_version=0,
+            changed_by=self.operator["id"],
+        )
+        return self.database.select_work_item_for_planning(
+            project_key="other-list-project",
+            work_item_id=other_work_item["id"],
+            planner_profile_name="Planner",
+            configuration_name="default",
+            source_revision="c" * 40,
+            expected_context_version_id=other_project["context_version_id"],
+            expected_work_item_version_id=other_work_item["work_item_version_id"],
+            expected_thread_generation=1,
+            expected_thread_version=1,
+            expected_configuration_version=1,
+            selected_by=self.operator["id"],
+            idempotency_key="select-other-list-project",
+        )
+
     def planner_attempt(
         self, *, source_revision: str | None = None
     ) -> tuple[dict[str, object], dict[str, object]]:
@@ -995,6 +1054,31 @@ class WorkPlanningStorageTests(unittest.TestCase):
             ),
             [],
         )
+        self.record_ready(selected)
+        self.assertEqual(
+            [
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project"
+                )
+            ],
+            [selected["id"]],
+        )
+        self.assertEqual(
+            [
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project", state="ready"
+                )
+            ],
+            [selected["id"]],
+        )
+        self.assertEqual(
+            self.database.list_work_planning_selections(
+                "planning-project", state="selected"
+            ),
+            [],
+        )
         descending_ids = [f"wps_{value:032x}" for value in range(100, 0, -1)]
         with (
             mock.patch.object(
@@ -1040,6 +1124,43 @@ class WorkPlanningStorageTests(unittest.TestCase):
         self.assertEqual(bounded_selected[0]["id"], latest["id"])
         self.assertNotIn(selected["id"], {item["id"] for item in bounded})
         self.assertNotIn(selected["id"], {item["id"] for item in bounded_selected})
+        other_selected = self.select_for_other_project()
+        self.assertEqual(
+            [
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project"
+                )
+            ],
+            [item["id"] for item in bounded],
+        )
+        self.assertEqual(
+            [
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project", state="selected"
+                )
+            ],
+            [item["id"] for item in bounded_selected],
+        )
+        self.assertNotIn(
+            other_selected["id"],
+            {
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project"
+                )
+            },
+        )
+        self.assertNotIn(
+            other_selected["id"],
+            {
+                item["id"]
+                for item in self.database.list_work_planning_selections(
+                    "planning-project", state="selected"
+                )
+            },
+        )
         for invalid_limit in (0, 101, True):
             with (
                 self.subTest(limit=invalid_limit),
