@@ -64,6 +64,7 @@ show_missing = true
 [tool.mutmut]
 source_paths = ["src/magic_glass_box"]
 also_copy = [
+    ".github/",
     ".dockerignore",
     "Makefile",
     "panopticon.yml",

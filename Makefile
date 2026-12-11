@@ -2,8 +2,9 @@ PYTHON ?= .venv/bin/python
 UV ?= uv
 MUTMUT ?= "$(PYTHON)" scripts/run_mutmut.py
 MUTMUT_RUN_ARGS ?= --max-children 4
+WORK_PLANNING_MUTATION_SCOPE := src/magic_glass_box/work_planning.py:src/magic_glass_box/storage/work_planning.py
 
-.PHONY: test lint coverage mutation mutation-clean quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor live-worker-storage live-remote-appliance live-remote-appliance-ssh live-remote-appliance-execution
+.PHONY: test lint coverage mutation mutation-clean mutation-work-planning quality dependency-lock dependency-audit candidate-test gate-test integration-test service-sidecar-test live-supervisor live-worker-storage live-remote-appliance live-remote-appliance-ssh live-remote-appliance-execution
 .PHONY: require-git
 
 require-git:
@@ -31,6 +32,18 @@ mutation-clean:
 	@if [ -d mutants ]; then find mutants -depth -delete; fi
 	@find src tests -depth \( -type d -name __pycache__ -o -path '*/__pycache__/*' \) -delete
 	$(MAKE) PYTHON="$(PYTHON)" mutation
+
+mutation-work-planning: require-git
+	@if [ -d mutants ]; then find mutants -depth -delete; fi
+	@find src tests -depth \( -type d -name __pycache__ -o -path '*/__pycache__/*' \) -delete
+	PYTHONDONTWRITEBYTECODE=1 MGB_MUTMUT_ONLY="$(WORK_PLANNING_MUTATION_SCOPE)" \
+		$(MUTMUT) run --max-children 1 \
+		'magic_glass_box.work_planning.*' \
+		'magic_glass_box.storage.work_planning.*'
+	MGB_MUTMUT_ONLY="$(WORK_PLANNING_MUTATION_SCOPE)" \
+		$(MUTMUT) export-cicd-stats
+	"$(PYTHON)" scripts/check_mutation_score.py \
+		--stats mutants/mutmut-cicd-stats.json --minimum 80
 
 quality: lint coverage
 

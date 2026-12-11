@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+MUTMUT_ONLY_ENV = "MGB_MUTMUT_ONLY"
+
 
 def _pin_pyjwt_crypto() -> None:
     # Mutmut snapshots sys.modules, runs its covered-line pass, then unloads
@@ -15,8 +20,33 @@ def _pin_pyjwt_crypto() -> None:
     _ = (jwt.PyJWK, jwt.PyJWT)
 
 
+def _apply_only_mutate_scope() -> None:
+    raw_scope = os.environ.get(MUTMUT_ONLY_ENV)
+    if raw_scope is None:
+        return
+    paths = [item for item in raw_scope.split(os.pathsep) if item]
+    if not paths:
+        raise RuntimeError(f"{MUTMUT_ONLY_ENV} must name at least one Python file")
+    for path in paths:
+        candidate = Path(path)
+        if (
+            candidate.is_absolute()
+            or ".." in candidate.parts
+            or candidate.suffix != ".py"
+            or not candidate.is_file()
+        ):
+            raise RuntimeError(
+                f"{MUTMUT_ONLY_ENV} contains an invalid project-local Python file: "
+                f"{path}"
+            )
+    from mutmut.configuration import config
+
+    config().only_mutate = paths
+
+
 def main() -> None:
     _pin_pyjwt_crypto()
+    _apply_only_mutate_scope()
     from mutmut.__main__ import cli
 
     cli()

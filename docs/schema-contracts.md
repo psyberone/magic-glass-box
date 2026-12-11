@@ -435,6 +435,37 @@ final rejected correction request. Existing executions and holds migrate
 without synthetic measurements, availability claims, coordinator actions, or
 new workflow authority.
 
+Control-plane schema v53 gives terminal run attempts one bounded failure class:
+`agent_failure`, `gateway_timeout`, or `provider_ambiguous`. The detailed
+provider response remains outside the durable attempt row. The same migration
+preserves the correction-ceiling and workflow-ruling relations while adding the
+`no_candidate_changes` ruling kind. The landing-authority mismatch ruling and
+its recovery shape predate schema v53.
+
+Control-plane schema v54 pins each registered Krab instance to an admitted
+schema contract (7 or 8) and records contract changes in an immutable event
+stream. Schema v56 widens only that admitted set to include Krab schema 9; it
+does not infer compatibility or silently upgrade an existing registration.
+
+Control-plane schema v55 records quota-backed worker-storage pools, exact
+per-attempt byte/inode reservations, the admitted enforcement document, final
+measurements, release reason, and append-only pool and reservation events. A
+reservation is authority for one attempt only; it does not make an unenforced
+host directory satisfy the worker-storage contract.
+
+Control-plane schema v57 supplies the M20A planning-authority kernel. It stores
+versioned project-local selection and disposition grants, immutable pinned
+selections, readiness assessments, work-plan revisions, exact human
+dispositions, and an append-only transition stream. The typed plan carries
+scope, exclusions, intended changes, affected components, RED/happy/sad
+verification, required evidence, dependencies, sequencing, risks, assumptions,
+questions, and declared external effects. A corrected plan digest explicitly
+binds the prior plan and changes-requested disposition. Only the latest
+selection for a work item and active work thread can project an effective
+approval; later selection, pin drift, or thread completion makes older approval
+history stale without rewriting it. Plan revisions are bounded by the pinned
+workflow configuration, and selection listings impose a finite read limit.
+
 M18 external-review remediation R4 publishes
 `state-backup-manifest-v1.schema.json`. The manifest inventories one coherent
 SQLite online snapshot and the retained-result set referenced by that exact

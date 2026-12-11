@@ -3774,7 +3774,138 @@ unenforced-storage acknowledgement does not complete M19 either.
 
 ## Milestone 20: work readiness and human-approved plans
 
-**Status: next planned workflow-authority slice after completed M19**
+**Status: M20A implementation complete; Five Gates remediation active; M20B
+follows acceptance**
+
+M20 is implemented and reviewed as four honest checkpoints. Later checkpoints
+consume the authority established by earlier ones; they do not widen an earlier
+checkpoint after it has been accepted:
+
+- **M20A — durable planning authority kernel:** add the project-local selector
+  and plan-disposition authorities, immutable selection/readiness/plan/
+  disposition records, exact work-item/context/source/environment/profile pins,
+  optimistic versions, bounded typed artifacts, and stale, duplicate, and
+  self-approval rejection. This checkpoint records authority but does not start
+  an agent or an implementation workflow.
+- **M20B — pinned planner execution:** add the read-only planning prescription,
+  gateway submissions, restart-safe director, incomplete-work return path, and
+  same-role planning correction loop. Add the explicit owner ruling or replan
+  action required when the pinned correction ceiling is reached; no agent may
+  silently extend or bypass that ceiling. Planner runs must author the M20A
+  records through exact run and attempt provenance; transcripts are never
+  authority.
+- **M20C — producer admission and provenance:** require the current approved
+  plan before the implementation director can create its initial producer,
+  invalidate admission when any material pin changes, and carry the plan
+  identity through candidate, review, validation, closeout, and audit records.
+- **M20D — operator surface and live exit proof:** expose the bounded CLI and
+  control-room read/actions, prove reconstruction across restarts, and execute
+  the deliberately incomplete-item, changes-requested, approval, and producer
+  admission scenario in the milestone exit below.
+
+Each checkpoint receives its own RED-first happy/sad-path tests, internal
+review, coverage check, and focused mutation pass. M20A may introduce durable
+records and local authority grants, but it must not make a generic workflow
+engine or make a work-log `plan` entry authoritative.
+
+M20A completed on 2026-12-02. Schema 57 now records versioned project-local
+selection and disposition authority, exact immutable selection pins, bounded
+typed readiness/plan/disposition documents, exact live planner run-and-attempt
+provenance, optimistic state transitions, the planning correction loop, stale
+approval projection, and an append-only event chain. The kernel reconstructs
+the current authorized state after restart and rejects stale inputs, duplicate
+or wrong-plan dispositions, unauthorized actors, and planner self-approval. It
+does not launch a planner or producer, expose an operator surface, or admit an
+implementation workflow; those remain M20B-M20D work. In the full local
+integration layout, where the sibling imitation-krab checkout is available,
+the final serial gate executes 1,911 unittest cases at 87% branch-aware
+coverage overall, with 89% for the planning storage and 98% for its domain
+contracts. An isolated checkout executes 1,905 cases with one class-level skip
+covering the six live Krab transport methods; that is the expected GitHub
+`quality` layout, not a different product result.
+
+The 2026-12-10 Five Gates remediation added revocation and cross-project proofs,
+single-current-approval projection, rollback injection, exact correction
+feedback links and ceilings, complete planner provenance checks, bounded
+listing, immutable-plan/disposition/event proofs, non-empty migration evidence,
+and the missing plan execution/evidence fields. A locked GitHub Actions
+workflow now supplies the repository `quality` check. Live main-branch
+protection requires that named context; strictness, status-app binding, and
+administrator enforcement remain repository-administrator policy outside MGB.
+
+The second Five Gates remediation orders bounded selection reads by the
+monotonic admitted-selection event, so the current non-superseded selection
+remains reachable after more than 100 historical selections even when wall
+clock timestamps collide. It proves the limit on both filtered and unfiltered
+reads and covers every readiness, plan, disposition, and planning-event
+immutability trigger for both update and deletion. The multi-hour clean
+mutation campaign remains an explicit milestone/release gate rather than an
+impractical per-PR hosted job; GitHub `quality` enforces lint, the unittest
+suite, and the 85% branch-aware coverage floor. Main branch protection requires
+the context, while its non-strict, app-unpinned policy and administrator bypass
+remain visible repository settings rather than source-tree guarantees.
+
+The documented `make quality` gate executed 1,911 unittest cases in 460 seconds
+for this remediation because the sibling imitation-krab checkout was present.
+Five Gates reproduced 1,905 cases with one class-level skip in isolated clones
+of both `2c4aa0e` and `35edd71`; GitHub `quality` checks out only this repository
+and therefore has the same standalone shape. The six-case difference is fully
+accounted for by the live Krab transport class rather than a disagreement about
+test discovery or the M20A coverage result.
+
+Focused fault injection then reproduced the remaining evidence gaps directly.
+Replacing the state-filtered limit with `1000` failed the bounded-list test;
+restoring the old timestamp/random-ID ordering against 100 deliberately tied
+timestamps also failed because it hid the current selection;
+neutralizing the readiness-update, plan-delete, disposition-delete, and
+event-delete triggers produced four independent failures in the append-only
+test. Restoring the production implementations returned both focused tests to
+green. This supplements, without relabelling or rerunning, the prior exported
+2,269/2,579 mutation result.
+
+The fix-only rescore then exercised the rewritten selection query itself. The
+listing proof now creates an eventful selection and a selected item in a second
+project, and asserts both filtered and unfiltered reads remain duplicate-free,
+bounded, and project-local. Three independent fault injections—removing the
+unfiltered project predicate, removing the filtered project predicate, and
+removing the unfiltered selected-event kind predicate—each fail that focused
+test before the unchanged production query returns it to green. The rescore
+also established the environment-dependent 1,911/1,905 test-count explanation
+above. The resulting full local `make quality` gate ran 1,911 cases in 543
+seconds at 87% branch-aware coverage overall, with planning storage at 89% and
+its domain contracts at 98%. The required `quality` context was already present
+in live main-branch protection; this remediation does not claim stronger
+strictness, app identity, or administrator enforcement than that configuration
+provides.
+
+Human triage of the rescore found that moving the original selection to
+`ready` had left exactly 100 rows in the `selected` state, so the filtered
+default limit could again be ignored without changing the result. The bounded
+fixture now retains 101 matching selected rows. Replacing the filtered limit
+with `1000` therefore fails independently while the production query continues
+to return only the newest 100. The final local `make quality` gate for this
+triage ran 1,911 cases in 409 seconds at the same 87% overall, 89% planning-
+storage, and 98% planning-contract coverage levels.
+
+Planning-authority grant and revocation remain internal, operator-only storage
+administration in M20A. They are not exposed through the service, worker
+gateway, CLI, or control room, and selection or disposition authority cannot
+grant more authority. A public administrative surface requires a later,
+separately reviewed capability rather than being smuggled into ordinary plan
+actions.
+
+The reproducible clean-cache mutation gate now generates only
+`work_planning.py` and `storage/work_planning.py`, runs serially, and enforces
+the repository's 80% floor. Its clean pass killed 2,122/2,579 mutants (82.28%)
+with no timeout, suspicious, or untested outcomes. Survivor-driven exact
+authority-envelope and read-projection assertions then killed another 147
+mutants; the exported evidence is 2,269/2,579 (87.98%). The remaining sampled
+survivors are diagnostic-label changes, SQLite keyword-case equivalents, or
+branches that require violating trusted schema/transaction invariants. Final
+value assertions found during that classification were added without inflating
+the published score. M20A therefore preserves the accepted boundary: validate
+untrusted inputs at admission, then trust MGB's private control-plane state
+rather than manufacturing corrupt-database tests.
 
 Extend the fixed implementation prescription with an explicit pre-build
 boundary. An authorized human or agent may select a work item for consideration,
@@ -3827,6 +3958,13 @@ authority, or permit material scope expansion. A material change to the work
 item, project context, source baseline, environment, or plan invalidates the
 approval and requires an explicit replan or owner ruling rather than guessed
 continuation.
+
+M20A fails closed when the pinned correction ceiling is exhausted: it neither
+extends the ceiling nor admits another same-pin selection. Until M20B supplies
+the explicit owner-ruling/replan action, the only available retry is a material
+pin change that creates a genuinely new planning selection. M20D must expose
+that later action as bounded operator authority before the planning loop is used
+unattended.
 
 Every transition uses optimistic versions and immutable artifact links. A
 restart reconstructs selection, readiness responsibility, the current plan,
